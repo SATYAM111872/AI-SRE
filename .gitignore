@@ -3,3 +3,5 @@ site/
 extra/
 reports/
 .env
+__pycache__/
+*.pyc
