@@ -7,7 +7,7 @@ import pandas as pd
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from telemetry import PATTERNS, RESOURCE, dependencies, normalize
+from telemetry import PATTERNS, RESOURCE, dependencies, normalize, propagation, rank_relative
 
 TOOLS = {"metrics": "window", "logs": "errors", "traces": "calls"}
 ACTIONS = {
@@ -166,6 +166,39 @@ def support(case, data):
         trace = .12 * weights.get("traces", 0) + .5*incoming - .25*outgoing
         scores[name] = dict(metric=round(metric, 3), logs=round(logs, 3), traces=round(trace, 3))
     return scores
+
+
+def investigation_context(case, data, names):
+    relative = rank_relative(case["evidence"]) or case["baseline"]
+    return dict(original=case["baseline"][:5], relative=relative[:5],
+                signals={s: propagation(data, s) for s in names})
+
+
+def evidence_vote(context, proposal, queries):
+    """Only a queried challenger with corroboration can displace Gemini."""
+    signals = context["signals"]
+    support = {name: [] for name in signals}
+    for kind, strength in (
+        ("relative rank", lambda name, r: int(context["relative"][:1] == [name])),
+        ("persistent onset", lambda name, r: r.get("fraction", 0)*(1-r.get("onset", 180)/180)),
+        ("affected callers", lambda name, r: r["callers"] - r["dependencies"]),
+        ("specific log burst", lambda name, r: max((v for k, v in r["bursts"].items()
+                                                   if k not in {"connection", "timeout", "error"}), default=0)),
+    ):
+        values = {name: strength(name, r) for name, r in signals.items()}
+        best = max(values.values())
+        leaders = [name for name, value in values.items() if value == best]
+        if best > 0 and len(leaders) == 1:
+            support[leaders[0]].append(kind)
+    order = list(dict.fromkeys([*proposal, *signals]))
+    counts = {name: len(reasons) for name, reasons in support.items()}
+    winner = max(order, key=counts.get)
+    queried = {q["service"] for q in queries}
+    if (winner in queried and counts[winner] >= counts[order[0]] + 2
+            and list(counts.values()).count(counts[winner]) == 1):
+        order.remove(winner)
+        order.insert(0, winner)
+    return order, support
 
 
 def rerank(scores, proposal=()):
@@ -337,7 +370,24 @@ def markdown(key, case, result):
             if "first_unix" in r:
                 stamp = pd.to_datetime(r["first_unix"], unit="s", utc=True)
                 lines.append(f"  First matching incident log at {stamp}.")
-        if "model_vote" in result:
+        if "votes" in result:
+            lines += ["", "## Competing hypotheses", ""]
+            for role, vote in zip(("Investigator", "Critic", "Adjudicator"), result["votes"]):
+                candidates = [view(case)[i]["service"] for i in vote["ranking"][:2]]
+                lines.append(f"- {role} ranked {' then '.join(candidates)} and cited {vote['query']}. "
+                             f"Could the alternative explain the incident alone? {vote['alternative_explains']}.")
+            lines += ["", f"The evidence rule selected {result['ranking'][0]}."]
+            for name, reasons in result["support"].items():
+                if reasons:
+                    lines.append(f"- {name} led on {', '.join(reasons)}.")
+            for name in result["ranking"][:2]:
+                info = result["signals"][name]
+                lines.append(f"- {name} had {info['callers']} affected callers and "
+                             f"{info['dependencies']} affected dependencies.")
+                if "onset" in info:
+                    lines.append(f"  {info['indicator']} rose at +{info['onset']}s and was high "
+                                 f"for {info['fraction']:.1%} of samples.")
+        elif "model_vote" in result:
             lines += ["", "## Evidence-based ranking", "",
                       f"Gemini proposed {result['proposal'][0]} and cited {result['model_vote']['query']}. "
                       f"The combined ranking selected {result['ranking'][0]} after {result['rounds']} calls "

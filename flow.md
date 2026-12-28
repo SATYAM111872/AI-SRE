@@ -19,6 +19,7 @@ Each version includes all decisions it makes for the same incidents. A pending r
 | Baseline | 592/735 | 80.54% | 88.44% | 92.93% | 97.28% | 0.8697 |
 | V1 | 599/735 | 81.50% | 90.07% | 94.01% | 98.50% | 0.8812 |
 | V2 | 602/735 | 81.90% | 90.34% | 94.15% | 97.96% | 0.8826 |
+| V3 | 638/735 | 86.80% | 91.56% | 94.15% | 97.96% | 0.9093 |
 
 ## RE1
 
@@ -27,6 +28,7 @@ Each version includes all decisions it makes for the same incidents. A pending r
 | Baseline | 318/375 | 84.80% | 92.00% | 96.00% | 99.73% | 0.9056 |
 | V1 | 318/375 | 84.80% | 92.00% | 96.00% | 99.73% | 0.9056 |
 | V2 | 318/375 | 84.80% | 92.00% | 96.00% | 99.73% | 0.9056 |
+| V3 | 345/375 | 92.00% | 94.67% | 96.00% | 98.67% | 0.9439 |
 
 ## RE2
 
@@ -35,6 +37,7 @@ Each version includes all decisions it makes for the same incidents. A pending r
 | Baseline | 235/270 | 87.04% | 93.33% | 96.67% | 99.26% | 0.9187 |
 | V1 | 233/270 | 86.30% | 92.96% | 97.04% | 99.63% | 0.9158 |
 | V2 | 240/270 | 88.89% | 95.93% | 98.52% | 99.63% | 0.9355 |
+| V3 | 246/270 | 91.11% | 96.30% | 98.52% | 100.00% | 0.9480 |
 
 ## RE3
 
@@ -43,8 +46,59 @@ Each version includes all decisions it makes for the same incidents. A pending r
 | Baseline | 39/90 | 43.33% | 58.89% | 68.89% | 81.11% | 0.5733 |
 | V1 | 48/90 | 53.33% | 73.33% | 76.67% | 90.00% | 0.6756 |
 | V2 | 44/90 | 48.89% | 66.67% | 73.33% | 85.56% | 0.6283 |
+| V3 | 47/90 | 52.22% | 64.44% | 73.33% | 88.89% | 0.6491 |
 
 <!-- rankings:end -->
+
+## V3 investigation
+
+```mermaid
+flowchart TD
+    A[Metric evidence and known onset] --> B{V2 route}
+    B -->|Metrics only or strong resource signal| C[Relative metric ranking]
+    B -->|Ambiguous with logs or traces| D[Compare rankings, timing, log rates and affected links]
+    D --> E[Gemini planner selects tools]
+    E --> F[Investigator tests two hypotheses]
+    F --> G{Conflict or low confidence?}
+    G -->|No| H[Check independent evidence votes]
+    G -->|Yes| I[Unused tools and Gemini critic]
+    I --> J{Different first choice?}
+    J -->|Yes| K[Adjudicator evaluates both votes]
+    J -->|No| H
+    K --> H
+    H --> L[Qualitative confidence and checked report]
+    C --> L
+```
+
+V3 reads raw telemetry on each new incident. It retains the V2 routing policy. Metric-only incidents and strong resource anomalies use relative ranking. Ambiguous incidents with logs or traces go to Gemini.
+
+### Measurements and ranking
+
+- **Timing.** For each increasing metric, look for two consecutive readings above the pre-incident median plus three scale units in the first 180 seconds. Scale is the largest of the pre-incident standard deviation, 10% of the absolute median and 1e-9. Keep the most persistent indicator per service, breaking ties by earlier onset. Persistence is the fraction of finite readings above threshold.
+- **Propagation.** Count distinct callers and callees with a link change score of at least one. Affected callers can point to a shared dependency. The direction alone cannot establish causation.
+- **Log bursts.** Compare each error category as a fraction of all service log lines across equal 180-second windows. Require five lines on each side and two incident matches. The model sees positive rate changes. The ranker uses the strongest specific increase and the timeout increase.
+- **Statistical evidence.** Gemini sees the original and relative top five. The planner reserves tool coverage for a competing relative leader when available.
+
+### Evidence voting and review
+
+Each signal awards one vote to its unique positive leader. Tied or absent signals abstain.
+
+1. First place in the relative metric ranking.
+2. Highest persistence multiplied by the fraction of the 180-second window remaining at onset.
+3. Largest positive difference between affected callers and affected dependencies.
+4. Largest specific log-rate increase, excluding generic errors, timeouts and connection failures.
+
+Gemini's first choice stays in place unless a queried challenger leads the entire field outright and beats that choice by two or more votes. The report lists the supporting signals. These rules are heuristics. No benchmark labels, fitted weights or probability calibration determine a ranking.
+
+A critic checks ambiguous or conflicting votes. If the investigator and critic disagree on first place, an adjudicator reviews both. Each role uses the same Gemini model. Completed investigations take two to four successful requests. Missing decisions remain pending.
+
+### Run V3
+
+```bash
+python gemini_agent.py --v3 --gemini --shuffle --limit 735 --calls 500
+```
+
+The attempt budget includes retries. Matching checkpoints from the current run allow interrupted investigations to resume. V3 writes reports, rounds and request history under `reports/investigation_v2/v3/`. It records fresh decisions in the shared comparisons file and updates the four Markdown tables.
 
 ## Adaptive investigation (V2)
 
@@ -149,6 +203,8 @@ The benchmark supplies the incident start. Each system receives the same metric 
 
 ### 1. Prepare evidence
 
+The offline [relative latency experiment](ALL_DATASET_EVALUATION.md#relative-latency-experiment) reuses these metric observations. It leaves the agent's original rankings and routing unchanged.
+
 [prepare_cases.py](prepare_cases.py) checks the catalog, available files and injection time. It saves derived data under an opaque ID. [telemetry.py](telemetry.py) creates evidence records with IDs local to each incident.
 
 - **Metrics** use the original [statistical method](sre_flow.py). For at least five readings on each side, divide the median increase by the largest of the earlier standard deviation, 10% of the absolute earlier median, and 1e-9. Positive scores are capped at 10. The ranker sums up to three per service.
@@ -238,6 +294,8 @@ Latency includes the shared offline extraction time for each method plus live in
 The results are exploratory. The thresholds and queries were designed after examining this benchmark, and the same services appear in repeated incidents. A stronger generalization test needs a held-out application or a new set of incidents.
 
 ## Run notes
+
+### Original benchmark history
 
 The recorded experiment started with RE3. The first pilot decision returned an unknown citation. The runner reused its saved queries and retried the decision with a schema constrained to the IDs presented. After the two pilot cases the instructions omitted example IDs to avoid suggesting particular candidates. The other runs retained the same scoring and routing rules.
 

@@ -10,7 +10,7 @@ import pandas as pd
 
 from prepare_cases import ROOT as ORIGINAL, OUT as ADAPTIVE, case_id
 from sre_flow import DATA, REPORTS
-from telemetry import metric_records, rank
+from telemetry import metric_records, rank, rank_relative
 
 
 OUT = REPORTS / "all_baseline_cases.jsonl"
@@ -82,13 +82,15 @@ def ranking_sections(original, adaptive):
     if v1.empty:
         v1 = adaptive[adaptive.system == "V1"]
     v2 = adaptive[adaptive.system.isin(["V2 local", "V2 gemini"])]
+    v3 = adaptive[adaptive.system == "V3"]
+    systems = [("Baseline", baseline), ("V1", v1), ("V2", v2), ("V3", v3)]
     lines = []
     for suite in SUITES:
         lines += [f"## {suite}", "",
                   "| System | Correct / cases | Acc@1 | Acc@2 | Acc@3 | Acc@5 | MRR@5 |",
                   "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
         progress = []
-        for name, frame in (("Baseline", baseline), ("V1", v1), ("V2", v2)):
+        for name, frame in systems:
             part = frame if suite == "All" else frame[frame.suite == suite]
             ranks = part.set_index(["suite", "key"])["rank"]
             if not ranks.index.is_unique:
@@ -107,6 +109,26 @@ def ranking_sections(original, adaptive):
             lines.append(f"| {name} | {ranks.eq(1).sum()}/{len(ranks)} | {scores} | {stats['mrr_at_5']:.4f} |")
         lines += [""] + ([" ".join(progress), ""] if progress else [])
     return "\n".join(lines)
+
+
+def record_live(rows):
+    """Publish only newly finished live decisions. Never reconstruct old predictions."""
+    if not rows:
+        return
+    path = ADAPTIVE/"comparisons.csv"
+    live = pd.DataFrame(rows)
+    frame = live
+    if path.exists():
+        previous = pd.read_csv(path, dtype={"key": str})
+        replace = previous.system.eq("V3") & previous.key.isin(live.key)
+        frame = pd.concat([previous[~replace], live], ignore_index=True)
+    if frame.loc[frame.system == "V3", "key"].duplicated().any():
+        raise ValueError("Duplicate V3 incident")
+    temp = path.with_suffix(".tmp")
+    frame.to_csv(temp, index=False)
+    temp.replace(path)
+    refresh_rankings(adaptive=frame)
+    print("New V3 results", live.groupby("route").hit.agg(["size", "sum"]))
 
 
 def refresh_rankings(path=REPORT, *, original=None, adaptive=None):
@@ -163,10 +185,36 @@ def summarize():
     print(json.dumps(output, indent=2))
 
 
+def compare_relative():
+    """Recompute both statistical methods without touching historical reports."""
+    rows = []
+    catalog = pd.read_parquet(DATA / "cases.parquet")
+    if len(catalog) != 735 or catalog.case.nunique() != 735:
+        raise ValueError("Expected 735 distinct incidents")
+    for case in catalog.itertuples(index=False):
+        records = metric_records(DATA / case.case, int(case.inject_time))
+        row = dict(suite=case.suite, fault=case.fault)
+        for name, method in (("baseline", rank), ("relative", rank_relative)):
+            order = method(records)
+            truth = case.root_cause_service
+            row[name] = order.index(truth) + 1 if truth in order else 0
+        rows.append(row)
+    frame = pd.DataFrame(rows)
+    for name, group in [("All", frame), *frame.groupby("suite"), *frame.groupby("fault")]:
+        old, new = group.baseline.eq(1), group.relative.eq(1)
+        print(name, len(group), "cases, fixed", (~old & new).sum(), "lost", (old & ~new).sum())
+        for method in ("baseline", "relative"):
+            print(method, group[method].eq(1).sum(), {k: round(v, 6) for k, v in ranking_metrics(group[method]).items()})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--summary-only", action="store_true", help="Reuse all 735 saved rankings")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--summary-only", action="store_true", help="Reuse all 735 saved rankings")
+    mode.add_argument("--relative", action="store_true", help="Compare relative latency scoring on raw metrics")
     args = parser.parse_args()
+    if args.relative:
+        return compare_relative()
     if not args.summary_only:
         evaluate()
     summarize()

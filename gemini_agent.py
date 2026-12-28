@@ -8,11 +8,15 @@ import re
 import subprocess
 import sys
 import time
+from threading import Lock
 
+from evaluate_all_baseline import record_live
 from gemini_transport import keys
-from investigator import (TOOLS, choose, diagnose, execute_plan, followup, markdown, needs_model,
-                          observe, options, parse_vote, rerank, support, validate, view)
-from verify_evidence import audit
+from investigator import (TOOLS, choose, diagnose, evidence_vote, execute_plan,
+                          followup, investigation_context, markdown, needs_model, observe, options,
+                          parse_vote, rerank, support, validate, view)
+from telemetry import extract, rank_relative, timeline
+from verify_evidence import audit, check_records
 from prepare_cases import OUT, ROOT, case_id, cases, read, save, signals
 from sre_flow import DATA
 
@@ -139,6 +143,18 @@ Metric medians cover the minute before and the first two minutes after onset.
 Return up to five distinct observed E IDs in order, one per service. Cite one useful Q ID.
 Use low confidence for conflicting evidence. If reviewing a prior vote, reconsider it against
 the new results. Return only JSON."""
+REVIEW = {
+    "plan": "Choose tools that distinguish the relative ranking from plausible failing dependencies.",
+    "decide": "Compare the first two hypotheses. Test the leader against the strongest competing cause.",
+    "critic": "Challenge the prior diagnosis. Check contrary evidence before returning your own ranking.",
+    "adjudicate": "Resolve the competing votes using measurements. Prefer specific evidence over vote count.",
+}
+SIGNALS = """ Relative ranks use log2 latency growth. Onset is seconds from incident start,
+fraction is the share of high readings in 180s. Callers and dependencies count abnormal links.
+Bursts are increases in log category rates. Missing measurements are inconclusive."""
+COUNTERFACTUAL = """ Rank at least two services when available. Cite a query for a leading
+hypothesis. If the first service were healthy, could the second explain the observations?
+Set alternative_explains to yes, no or unknown. Treat this as a hypothesis."""
 TRANSIENT = {"408", "500", "502", "503", "504", "connection_error", "deadline", "invalid_json"}
 MAX_ATTEMPTS = 5
 
@@ -158,7 +174,15 @@ def payload(stage, context):
                         "items": {"type": "STRING", "enum": list(context["menu"])}}}}
     else:
         spec = schema(stage, context)
-    return {"system_instruction": {"parts": [{"text": PLAN if plan else DECIDE}]},
+    prompt = PLAN if plan else DECIDE
+    if "signals" in context:
+        prompt += SIGNALS + " " + REVIEW[stage]
+        if not plan:
+            prompt += COUNTERFACTUAL
+            spec["properties"]["alternative_explains"] = {"type": "STRING", "enum": ["yes", "no", "unknown"]}
+            spec["required"].append("alternative_explains")
+            spec["properties"]["ranking"]["minItems"] = min(2, len(context["observations"]))
+    return {"system_instruction": {"parts": [{"text": prompt}]},
             "contents": [{"parts": [{"text": text}]}],
             "generationConfig": {"responseMimeType": "application/json", "responseSchema": spec,
                                  "maxOutputTokens": 512, "temperature": 0}}
@@ -178,9 +202,11 @@ def transport(api_key, body, timeout, socket_timeout=90):
 
 
 class Budget:
-    def __init__(self, api_key, slot, calls, delay):
+    _ledger_lock = Lock()
+
+    def __init__(self, api_key, slot, calls, delay, output=None):
         self.api_key, self.slot, self.left, self.delay = api_key, slot, calls, delay
-        self.ledger = OUT / "requests.jsonl"
+        self.ledger = (output or OUT) / "requests.jsonl"
         self.ledger.parent.mkdir(parents=True, exist_ok=True)
         self.next_start = 0
         if self.ledger.exists():
@@ -190,7 +216,7 @@ class Budget:
                     self.next_start = max(self.next_start, row.get("resume_after", 0))
 
     def record(self, **event):
-        with self.ledger.open("a", encoding="utf8") as handle:
+        with self._ledger_lock, self.ledger.open("a", encoding="utf8") as handle:
             handle.write(json.dumps(dict(slot=self.slot, time=time.time(), **event)) + "\n")
 
     def begin(self, key, seconds):
@@ -234,12 +260,20 @@ class Budget:
                 raise Pending(status)
 
 
-def investigate(folder, case, data, key, budget):
+def investigate(folder, case, data, key, budget, v3=False):
     scores = support(case, data)
     order, evidence_gap, _ = rerank(scores)
+    extra_context = {}
+    if v3:
+        data = dict(data, timeline=timeline(folder, case))
+        extra_context = investigation_context(case, data, order)
+        # Reserve a tool slot for a competing statistical leader.
+        first = extra_context["relative"][:1]
+        if first and first[0] in scores and first[0] != order[0]:
+            order = list(dict.fromkeys([order[0], first[0], *order]))
     observations, menu = options(case, data, order)
-    context = dict(observations=observations, menu=menu, evidence_scores=scores)
-    path = OUT/"rounds"/(key+".json")
+    context = dict(observations=observations, menu=menu, evidence_scores=scores, **extra_context)
+    path = (OUT/"v3" if v3 else OUT)/"rounds"/(key+".json")
     signature = hashlib.sha256(json.dumps([MODEL, PLAN, DECIDE, context, data["logs"], data["edges"]],
                                           sort_keys=True).encode()).hexdigest()
     state = read(path) if path.exists() else {}
@@ -247,8 +281,11 @@ def investigate(folder, case, data, key, budget):
         state = dict(signature=signature)
 
     def ask(stage, ctx, validator):
-        digest = hashlib.sha256(json.dumps(ctx, sort_keys=True).encode()).hexdigest()
+        request_input = payload(stage, ctx) if v3 else ctx
+        digest = hashlib.sha256(json.dumps(request_input, sort_keys=True).encode()).hexdigest()
         if stage not in state or state.get(stage+"_input") != digest:
+            if budget is None:
+                raise ValueError(f"Missing or stale {stage} checkpoint for {key}")
             state[stage] = budget.ask(stage, ctx, validator)
             state[stage+"_input"] = digest
             save(path, state)
@@ -263,17 +300,38 @@ def investigate(folder, case, data, key, budget):
     ids = validate_plan(ask("plan", context, validate_plan))
     queries = observe(folder, case, data, menu, ids)
     ctx = dict(context, results=queries)
-    for stage in ("decide", "review"):
+    stages = ("decide", "critic", "adjudicate") if v3 else ("decide", "review")
+    votes = []
+    for stage in stages:
         def validate_answer(answer):
-            return parse_vote(answer, observations, queries)
+            names = parse_vote(answer, observations, queries)
+            if v3:
+                if (len(names) < min(2, len(observations)) or
+                        answer.get("alternative_explains") not in ("yes", "no", "unknown")):
+                    raise ValueError("Missing competing hypothesis")
+                cited = next(q for q in queries if q["id"] == answer["query"])
+                if cited["service"] not in names[:2]:
+                    raise ValueError("Query must test a leading hypothesis")
+            return names
         vote = ask(stage, ctx, validate_answer)
         proposal = validate_answer(vote)
-        ranking, gap, totals = rerank(scores, proposal)
-        extra = followup(menu, queries, order, proposal, min(gap, evidence_gap), vote["confidence"])
-        if stage == "review" or not extra:
+        votes.append(vote)
+        if v3:
+            ranking, reasons = evidence_vote(extra_context, proposal, queries)
+            gap = len(reasons[ranking[0]])
+            conflict = (proposal[0] != extra_context["relative"][0] or ranking[0] != proposal[0]
+                        or vote["alternative_explains"] != "no" or vote["confidence"] != "high")
+            if stage == "adjudicate" or (stage == "critic" and votes[0]["ranking"][0] == vote["ranking"][0]):
+                break
+            if stage == "decide" and not conflict and gap >= 1:
+                break
+        else:
+            ranking, gap, totals = rerank(scores, proposal)
+        extra = followup(menu, queries, order, proposal, 0 if v3 else min(gap, evidence_gap), vote["confidence"])
+        if stage == "review" or (not v3 and not extra):
             break
         queries += observe(folder, case, data, menu, extra, len(queries))
-        ctx = dict(context, results=queries, prior_vote=vote, additional_tools=extra)
+        ctx = dict(context, results=queries, prior_vote=votes.copy() if v3 else vote, additional_tools=extra)
 
     refs = {r["service"]: r["id"] for r in observations}
     top = ranking[0]
@@ -283,8 +341,13 @@ def investigate(folder, case, data, key, budget):
                     query=related["id"], confidence="unrated")
     result = diagnose(case, decision, queries)
     result.update(mode="gemini", model=MODEL, model_vote=vote, proposal=proposal, scores=scores,
-                  totals=totals, margin=gap, rounds=3 if stage == "review" else 2,
-                  confidence_bin=confidence_bin("gemini", gap, proposal[0] == top))
+                  margin=gap, rounds=1+len(votes))
+    if v3:
+        result.update(votes=votes, signals=extra_context["signals"], support=reasons)
+    else:
+        result["totals"] = totals
+    reference = extra_context["relative"] if v3 else proposal
+    result["confidence_bin"] = confidence_bin("gemini", gap, top == reference[0])
     return result
 
 
@@ -292,31 +355,43 @@ def confidence_bin(route, gap, agrees=True):
     return f"{route}-{int(agrees)}-{int(gap >= 1)}-{int(gap >= 3)}"
 
 
-def local_result(case):
+def local_result(case, relative=False):
+    if relative:
+        order = rank_relative(case["evidence"]) or case["baseline"]
+        result = diagnose(dict(case, baseline=order), method="baseline")
+        result.update(mode="local", confidence_bin=confidence_bin("local", 0, order[0] == case["baseline"][0]))
+        return result
     result = diagnose(case, method="baseline")
     strength = result["evidence"][0]["weight"]
     result.update(mode="local", confidence_bin=confidence_bin("local", strength/3))
     return result
 
 
-def publish(key, case, result, calibration):
-    checks = read(ROOT/"audit"/(key+".json"))
+def publish(key, case, result, calibration, output, folder=None):
+    checks = (check_records(DATA/folder, case["start"], result["evidence"]) if folder is not None
+              else read(ROOT/"audit"/(key+".json")))
     if not audit(case, result) or not all(checks.get(r["id"]) for r in result["evidence"]):
         raise Pending("unverified observation")
     estimate = calibration.get(key, {}).get(result["confidence_bin"])
     probability = estimate["probability"] if estimate else None
     label = "unrated" if probability is None else (
         "high" if probability >= .8 else "medium" if probability >= .5 else "low")
-    result.update(incident_id=key, incident_start_unix=case["start"], confidence=label,
-                  calibration=estimate)
+    if folder is not None:
+        label = "low" if result.get("votes") else result["confidence"]
+        if result.get("votes") and result["ranking"][0] == result["proposal"][0] and result["margin"] >= 2:
+            label = "medium"
+        result.pop("confidence_bin")
+    else:
+        result["calibration"] = estimate
+    result.update(incident_id=key, incident_start_unix=case["start"], confidence=label)
     if result.get("decision"):
         result["decision"]["confidence"] = label
-    path = OUT/"agent"/(key+".json")
+    path = output/"agent"/(key+".json")
     report = markdown(key, case, result)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.with_suffix(".md").write_text(report, encoding="utf8")
     save(path, result)
-    pending = OUT/"pending"/path.name
+    pending = output/"pending"/path.name
     if pending.exists():
         save(pending, dict(resolved=True, time=time.time()))
 
@@ -365,46 +440,67 @@ def run_original(args, catalog):
     print(Counter(read(p)["mode"] for p in (ROOT/"agent").glob("*.json")))
 
 
-def run_adaptive(args, catalog):
-    if args.gemini:
-        budget = Budget(keys()[args.slot-1], args.slot, args.calls, args.delay)
+def run_adaptive(args, catalog, rows):
+    output = OUT/"v3" if args.v3 else OUT
     path = OUT/"calibration.json"
-    calibration = read(path) if path.exists() else {}
-    live = completed = pending = 0
+    if args.gemini:
+        budget = Budget(keys()[args.slot-1], args.slot, args.calls, args.delay, output)
+    calibration = read(path) if not args.v3 and path.exists() else {}
+    live = completed = pending = failures = 0
     for row in catalog.itertuples(index=False):
         key = case_id(row.case)
         name = key+".json"
-        if (OUT/"agent"/name).exists():
+        if (output/"agent"/name).exists():
             continue
-        case = read(ROOT/"features"/name)
+        start = time.monotonic()
+        folder = DATA/row.case
+        case = extract(folder, int(row.inject_time)) if args.v3 else read(ROOT/"features"/name)
         routed = needs_model(case)
         if routed and (not args.gemini or live >= args.limit or budget.left <= 0):
             pending += 1
             continue
-        start = time.monotonic()
         try:
             if routed:
                 live += 1
                 budget.begin(key, args.seconds)
-                folder = DATA/row.case
-                data = signals(folder, case, key)
-                result = investigate(folder, case, data, key, budget)
+                data = signals(folder, case, key, fresh=args.v3)
+                result = investigate(folder, case, data, key, budget, args.v3)
             else:
-                result = local_result(case)
+                result = local_result(case, args.v3)
             result["run_seconds"] = time.monotonic()-start
-            publish(key, case, result, calibration)
+            publish(key, case, result, calibration, output, row.case if args.v3 else None)
+            if args.v3:
+                order = result["ranking"][:5]
+                truth = row.root_cause_service
+                rank = order.index(truth)+1 if truth in order else 0
+                rows.append(dict(key=key, suite=row.suite, dataset=row.dataset, fault=row.fault,
+                                 system="V3", route=result["mode"], top=order[0], rank=rank,
+                                 hit=int(rank == 1), rr=1/rank if rank else 0))
             completed += 1
             if routed:
+                failures = 0
                 print(key, result["mode"], result["rounds"], result["root_cause_service"])
         except Pending as exc:
-            save(OUT/"pending"/name, dict(reason=str(exc), time=time.time()))
-            raise SystemExit(f"{key} pending ({exc}). Rerun after resolving the limit or outage.")
+            save(output/"pending"/name, dict(reason=str(exc), time=time.time()))
+            if not args.v3 or not routed:
+                raise SystemExit(f"{key} pending ({exc}). Rerun after resolving the limit or outage.")
+            pending += 1
+            failures += 1
+            print(f"{key} pending ({exc}).")
+            # A single case can exhaust its own attempts while the batch still has quota.
+            if str(exc) == "request budget reached" and budget.left > 0:
+                continue
+            if str(exc) not in TRANSIENT or failures >= 3:
+                # Finish the local route without spending more quota or substituting predictions.
+                budget.left = 0
     print(f"{completed} new reports, {pending} selected cases awaiting live review.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--original", action="store_true", help="Reproduce the two-call benchmark with fallbacks")
+    policy = parser.add_mutually_exclusive_group()
+    policy.add_argument("--v3", action="store_true", help="Use fresh telemetry, evidence voting and adaptive review")
+    policy.add_argument("--original", action="store_true", help="Reproduce the two-call benchmark with fallbacks")
     parser.add_argument("--calls", type=int, help="Adaptive API attempt budget per run (default 5)")
     parser.add_argument("--seconds", type=int, help="Adaptive per-case deadline (default 420 seconds)")
     parser.add_argument("--gemini", action="store_true", help="Enable live requests on routed cases")
@@ -419,6 +515,8 @@ def main():
     parser.add_argument("--close-budget", action="store_true",
                         help="Record pending routed cases as budget fallbacks without sending requests")
     args = parser.parse_args()
+    if args.v3 and not args.gemini:
+        parser.error("V3 requires --gemini for fresh investigations")
     if args.original:
         if args.calls is not None or args.seconds is not None:
             parser.error("--calls and --seconds require the adaptive policy")
@@ -450,7 +548,11 @@ def main():
     if args.original:
         run_original(args, catalog)
     else:
-        run_adaptive(args, catalog)
+        rows = []
+        try:
+            run_adaptive(args, catalog, rows)
+        finally:
+            record_live(rows)
 
 
 if __name__ == "__main__":

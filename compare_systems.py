@@ -9,7 +9,8 @@ import pandas as pd
 
 from evaluate_all_baseline import REPORT, ranking_metrics, refresh_rankings, update_results
 from gemini_agent import MODEL, confidence_bin, ledger, local_result
-from investigator import add_uncertainty, diagnose, markdown, needs_model, observe, options, rerank, support
+from investigator import (add_uncertainty, diagnose, markdown, needs_model, observe, options,
+                          rerank, support)
 from prepare_cases import DATA, OUT, ROOT, case_id, cases, read, save, signals
 from sre_flow import REPORTS
 from telemetry import errors, graph
@@ -280,7 +281,7 @@ def predictions(row):
     return ranks, bins, verified
 
 
-def calibrate(examples, groups):
+def calibrate(examples, groups, targets=None):
     """Exclude every repetition of the target scenario. Shrink sparse bins to the route rate."""
     counts, excluded = defaultdict(Counter), defaultdict(Counter)
     for key, bucket, hit in examples:
@@ -288,7 +289,7 @@ def calibrate(examples, groups):
             counts[name].update(total=1, correct=int(hit))
             excluded[groups[key], name].update(total=1, correct=int(hit))
     tables = {}
-    for key, group in groups.items():
+    for key, group in (groups if targets is None else targets).items():
         table = {}
         for name in counts:
             if "-" in name:
@@ -336,6 +337,10 @@ def evaluate_adaptive():
     for record in rows:
         record["p"] = calibration[record["key"]].get(record["bucket"], {}).get("probability")
     frame = pd.DataFrame(rows)
+    # Preserve fresh V3 rows when refreshing older runs.
+    if (OUT/"comparisons.csv").exists():
+        saved = pd.read_csv(OUT/"comparisons.csv", dtype={"key": str})
+        frame = pd.concat([frame, saved[saved.system == "V3"]], ignore_index=True)
     frame.to_csv(OUT/"comparisons.csv", index=False)
     lines = ["## Adaptive investigation (V2)", ""]
     breakdown = []

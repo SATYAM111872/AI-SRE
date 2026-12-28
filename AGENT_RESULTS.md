@@ -15,6 +15,7 @@ Each system receives a score only after it covers every case in that table. **Co
 | Baseline | 592/735 | 80.54% | 88.44% | 92.93% | 97.28% | 0.8697 |
 | V1 | 599/735 | 81.50% | 90.07% | 94.01% | 98.50% | 0.8812 |
 | V2 | 602/735 | 81.90% | 90.34% | 94.15% | 97.96% | 0.8826 |
+| V3 | 638/735 | 86.80% | 91.56% | 94.15% | 97.96% | 0.9093 |
 
 ## RE1
 
@@ -23,6 +24,7 @@ Each system receives a score only after it covers every case in that table. **Co
 | Baseline | 318/375 | 84.80% | 92.00% | 96.00% | 99.73% | 0.9056 |
 | V1 | 318/375 | 84.80% | 92.00% | 96.00% | 99.73% | 0.9056 |
 | V2 | 318/375 | 84.80% | 92.00% | 96.00% | 99.73% | 0.9056 |
+| V3 | 345/375 | 92.00% | 94.67% | 96.00% | 98.67% | 0.9439 |
 
 ## RE2
 
@@ -31,6 +33,7 @@ Each system receives a score only after it covers every case in that table. **Co
 | Baseline | 235/270 | 87.04% | 93.33% | 96.67% | 99.26% | 0.9187 |
 | V1 | 233/270 | 86.30% | 92.96% | 97.04% | 99.63% | 0.9158 |
 | V2 | 240/270 | 88.89% | 95.93% | 98.52% | 99.63% | 0.9355 |
+| V3 | 246/270 | 91.11% | 96.30% | 98.52% | 100.00% | 0.9480 |
 
 ## RE3
 
@@ -39,8 +42,17 @@ Each system receives a score only after it covers every case in that table. **Co
 | Baseline | 39/90 | 43.33% | 58.89% | 68.89% | 81.11% | 0.5733 |
 | V1 | 48/90 | 53.33% | 73.33% | 76.67% | 90.00% | 0.6756 |
 | V2 | 44/90 | 48.89% | 66.67% | 73.33% | 85.56% | 0.6283 |
+| V3 | 47/90 | 52.22% | 64.44% | 73.33% | 88.89% | 0.6491 |
 
 <!-- rankings:end -->
+
+## V3 evaluation
+
+[V3](flow.md#v3-investigation) starts from raw telemetry and uses fresh Gemini investigations on the model route. All 735 decisions completed without fallback. V3 corrected 50 V2 misses and lost 14 previously correct predictions. The local route improved from 502 to 529 correct out of 572. The Gemini route improved from 100 to 109 out of 163.
+
+Gemini's final vote was correct in 106 cases. Evidence voting changed four first choices, correcting three and leaving one incorrect. Of 163 investigations, 25 used two successful calls, 120 used three and 18 used four.
+
+The ledger records 515 attempts. Saved checkpoints confirm 482 completed stages. The other 33 attempts include 27 HTTP 503 responses, five invalid responses and one per-minute quota error. The critic response for incident `ab1bef79b41a` is saved but its completion event is missing from the ledger. Reported usage of 1,062,694 tokens is a lower bound.
 
 <!-- adaptive:start -->
 

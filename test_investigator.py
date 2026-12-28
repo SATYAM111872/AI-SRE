@@ -9,15 +9,42 @@ from unittest.mock import patch
 import pandas as pd
 
 import gemini_agent
-from investigator import choose, execute_plan, needs_model, parse_vote, rerank, validate
+from investigator import evidence_vote, choose, execute_plan, needs_model, parse_vote, rerank, validate
 import sre_flow
-from telemetry import dependencies, errors, extract, graph
+from telemetry import dependencies, errors, extract, graph, propagation, rank_relative, timeline
 from verify_evidence import check_records
 from compare_systems import calibrate, measure, paired
 from evaluate_all_baseline import ranking_sections, update_results
 
 
 class IncidentTest(unittest.TestCase):
+    def test_relative_latency_breaks_capped_ties(self):
+        records = [dict(source="metrics", service=s, indicator="latency-90",
+                        before=1, after=value, weight=10)
+                   for s, value in (("caller", 5), ("callee", 100))]
+        records.append(dict(source="logs", service="other", weight=100))
+        self.assertEqual(rank_relative(records), ["callee", "caller"])
+        records.append(dict(source="metrics", service="caller", indicator="cpu", weight=10))
+        self.assertEqual(rank_relative(records), ["caller", "callee"])
+
+    def test_relative_without_valid_latency(self):
+        self.assertEqual(rank_relative([]), [])
+        records = [dict(source="metrics", service=s, indicator="latency-50",
+                        before=0, after=10, weight=w) for s, w in (("a", 2), ("b", 5))]
+        self.assertEqual(rank_relative(records), ["b", "a"])
+
+    def test_challenger_requires_corroboration_and_a_query(self):
+        signals = {s: dict(callers=0, dependencies=0, bursts={}) for s in "ab"}
+        ctx = dict(relative=["b"], signals=signals)
+        vote = ["a", "b"]
+        queries = [dict(service="b")]
+        self.assertEqual(evidence_vote(ctx, vote, queries)[0], vote)
+        signals["b"]["callers"] = 2
+        self.assertEqual(evidence_vote(ctx, vote, [])[0], vote)
+        self.assertEqual(evidence_vote(ctx, vote, queries)[0], ["b", "a"])
+        signals["a"]["bursts"] = {"exception": .5}
+        self.assertEqual(evidence_vote(ctx, vote, queries)[0], vote)
+
     def setUp(self):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -39,6 +66,24 @@ class IncidentTest(unittest.TestCase):
         self.assertEqual(review["usage"]["promptTokenCount"], 10)
         self.assertNotIn("private", str(send.call_args))
         self.assertEqual(send.call_count, 1)
+
+    def test_fresh_local_route_reads_raw_telemetry_without_prior_reports(self):
+        from argparse import Namespace
+        args = Namespace(v3=True, gemini=True, slot=1, calls=1, delay=0, limit=1)
+        catalog = pd.DataFrame([dict(case=self.folder.name, suite="synthetic",
+                                     dataset="fixture", fault="test", inject_time=6,
+                                     root_cause_service="cart")])
+        rows = []
+        with patch.object(gemini_agent, "DATA", self.folder.parent), patch.object(
+                gemini_agent, "OUT", self.folder.parent/"reports"), patch.object(
+                gemini_agent, "keys", return_value=["fake"]), patch.object(
+                gemini_agent, "read", side_effect=AssertionError("Read old state")), patch.object(
+                gemini_agent, "transport") as transport:
+            gemini_agent.run_adaptive(args, catalog, rows)
+        transport.assert_not_called()
+        self.assertEqual(rows[0]["route"], "local")
+        self.assertEqual(rows[0]["top"], "web")
+        self.assertEqual(rows[0]["hit"], 0)
 
     def test_only_observed_sources(self):
         case = extract(self.folder, 6)
@@ -145,7 +190,7 @@ class AdaptiveTest(unittest.TestCase):
         self.assertEqual([s.splitlines()[0] for s in sections], ["All", "RE1", "RE2", "RE3"])
         for section in sections:
             rows = [line.split("|")[1].strip() for line in section.splitlines() if line.startswith("|")]
-            self.assertEqual(rows, ["System", "---", "Baseline", "V1", "V2"])
+            self.assertEqual(rows, ["System", "---", "Baseline", "V1", "V2", "V3"])
         self.assertIn("| Baseline | 1/3 | 33.33%", sections[0])
         self.assertIn("| V2 | Pending |", sections[0])
         self.assertIn("| V2 | 1/1 | 100.00%", sections[1])
@@ -153,6 +198,10 @@ class AdaptiveTest(unittest.TestCase):
         self.assertIn("| V2 | 0/1 | 0.00%", sections[3])
         adaptive.loc[2, "system"] = "V2 local"
         self.assertIn("| V2 | 2/3 | 66.67%", ranking_sections(original, adaptive))
+        live = adaptive.assign(system="V3", rank=[1, 1, 1])
+        combined = ranking_sections(original, pd.concat([adaptive, live]))
+        self.assertIn("| V3 | 3/3 | 100.00%", combined)
+        self.assertIn("| V2 | 2/3 | 66.67%", combined)
         adaptive.loc[2, "key"] = "unknown"
         with self.assertRaises(ValueError):
             ranking_sections(original, adaptive)
@@ -210,6 +259,38 @@ class AdaptiveTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_vote(decision, [], [dict(id="Q1")])
         self.assertEqual(rerank({"a": {"metric": 9}, "b": {"metric": 1}}, ["b"])[0], ["a", "b"])
+
+    def test_temporal_signal_requires_consecutive_readings(self):
+        pd.DataFrame(dict(time=range(10), a_cpu=[1]*5+[5, 1, 4, 4, 1],
+                          b_cpu=[1]*5+[1, 9, 1, 1, 1])).to_parquet(self.path/"metrics.parquet")
+        case = dict(start=5, evidence=[dict(source="metrics", indicator="cpu", service=s) for s in "ab"])
+        self.assertEqual(timeline(self.path, case), {"a": dict(indicator="cpu", onset=2, fraction=.6)})
+
+    def test_direction_and_volume_adjusted_log_bursts(self):
+        data = dict(timeline={}, logs={"db": dict(rows=[10, 100],
+                    categories={"error": [2, 10], "overflow": [0, 8]})},
+                    edges=[dict(caller="api", callee="db", change=2),
+                           dict(caller="db", callee="store", change=.2)])
+        self.assertEqual(propagation(data, "db"), dict(callers=1, dependencies=0, bursts={"overflow": .08}))
+        self.assertEqual(propagation(data, "api")["dependencies"], 1)
+
+    def test_v3_disagreement_uses_adjudicator_and_replays_without_transport(self):
+        case = dict(start=10, baseline=["a", "b"], multi=["a", "b"], sources=["metrics", "logs"],
+                    evidence=[dict(service=s, indicator="cpu", weight=1, id="E"+s, source="metrics")
+                              for s in "ab"])
+        data = dict(logs={}, edges=[])
+        vote = dict(ranking=["Ea", "Eb"], query="Q1", alternative_explains="unknown", confidence="low")
+        critic = dict(vote, ranking=["Eb", "Ea"])
+        self.transport.side_effect = [dict(status="200", answer=a)
+                                      for a in [dict(queries=["T1"]), vote, critic, vote]]
+        with patch("investigator.metric_window", return_value={"values": {}}), patch(
+                "gemini_agent.timeline", return_value={}):
+            result = gemini_agent.investigate(self.path, case, data, "abc", self.budget, v3=True)
+            replay = gemini_agent.investigate(self.path, case, data, "abc", None, v3=True)
+        self.assertEqual(result, replay)
+        self.assertEqual(result["rounds"], 4)
+        self.assertEqual(self.transport.call_count, 4)
+        self.assertEqual(result["votes"], [vote, critic, vote])
 
     def test_calibration_excludes_all_repetitions(self):
         bucket = gemini_agent.confidence_bin("gemini", 2)

@@ -4,6 +4,7 @@ import re
 import math
 import time
 
+import numpy as np
 import pandas as pd
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
@@ -84,6 +85,85 @@ def rank(records):
         totals[service] = (sum(sorted(signals["metrics"], reverse=True)[:3])
                            + max(signals["logs"], default=0) + max(signals["traces"], default=0))
     return sorted(totals, key=totals.get, reverse=True)
+
+
+def rank_relative(records):
+    """Rank metric evidence only, retaining the original order for ties."""
+    metrics = [r for r in records if r["source"] == "metrics"]
+    original = rank(metrics)
+    signals = defaultdict(lambda: defaultdict(float))
+    has_latency = False
+    for record in metrics:
+        service, kind = record["service"], record["indicator"]
+        if kind in RESOURCE:
+            kind = "resource"
+            value = record["weight"]
+        elif kind == "error":
+            value = record["weight"]
+        elif kind in ("latency-50", "latency-90"):
+            before, after = record["before"], record["after"]
+            if not 0 < before < after or not math.isfinite(after):
+                continue
+            value = math.log2(after) - math.log2(before)
+            has_latency = True
+        else:
+            continue
+        signals[service][kind] = max(signals[service][kind], value)
+    # Preserve a saturated resource signal on the original leader.
+    if not has_latency or signals[original[0]]["resource"] >= 10:
+        return original
+    return sorted(original, key=lambda s: sum(signals[s].values()), reverse=True)
+
+
+def timeline(folder, case):
+    """First sustained excursion and fraction of elevated samples in the first 180s."""
+    start = case["start"]
+    frame = pd.read_parquet(folder/"metrics.parquet").sort_values("time")
+    elapsed = frame.time.to_numpy() - start
+    pre, post = elapsed < 0, (elapsed >= 0) & (elapsed < 180)
+    result = {}
+    for r in case["evidence"]:
+        if r["source"] != "metrics":
+            continue
+        values = frame[r["service"] + "_" + r["indicator"]].to_numpy(dtype=float)
+        normal = values[pre & np.isfinite(values)]
+        current = values[post]
+        valid = np.isfinite(current)
+        if len(normal) < 5 or valid.sum() < 2:
+            continue
+        base = np.median(normal)
+        high = valid & (current > base + 3*max(np.std(normal, ddof=1), abs(base)*.1, 1e-9))
+        starts = np.flatnonzero(high[:-1] & high[1:])
+        if not len(starts):
+            continue
+        onset = float(elapsed[post][starts[0]])
+        fraction = round(float(high.sum()/valid.sum()), 3)
+        prior = result.get(r["service"])
+        if not prior or (fraction, -onset) > (prior["fraction"], -prior["onset"]):
+            result[r["service"]] = dict(indicator=r["indicator"], onset=onset, fraction=fraction)
+    return result
+
+
+def propagation(data, service):
+    """Compare local log bursts with evidence of a failing dependency."""
+    log = data["logs"].get(service, {})
+    before, after = log.get("rows", (0, 0))
+    bursts = {}
+    if min(before, after) >= 5:
+        for kind, (old, new) in log["categories"].items():
+            delta = new/after - old/before
+            if delta > 0 and new >= 2:
+                bursts[kind] = round(delta, 4)
+    incoming, outgoing = [], []
+    for edge in data["edges"]:
+        if edge["change"] < 1:
+            continue
+        if edge["callee"] == service:
+            incoming.append(edge["caller"])
+        if edge["caller"] == service:
+            outgoing.append(edge["callee"])
+    return dict(callers=len(set(incoming)), dependencies=len(set(outgoing)),
+                bursts=bursts, **data["timeline"].get(service, {}))
 
 
 def metric_records(folder, start):
