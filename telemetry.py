@@ -1,5 +1,6 @@
 """Read-only RCAEval telemetry. Only numeric aggregates and service identifiers leave this module."""
-from collections import defaultdict
+from collections import Counter, defaultdict
+import re
 import math
 import time
 
@@ -85,11 +86,15 @@ def rank(records):
     return sorted(totals, key=totals.get, reverse=True)
 
 
-def extract(folder, start):
-    t0 = time.perf_counter()
-    records = [dict(source="metrics", service=m["service"], indicator=service_metric(m["metric"])[1],
+def metric_records(folder, start):
+    return [dict(source="metrics", service=m["service"], indicator=service_metric(m["metric"])[1],
                     before=m["baseline_median"], after=m["incident_median"], weight=m["change_score"])
                for m in metric_evidence(folder, start)]
+
+
+def extract(folder, start):
+    t0 = time.perf_counter()
+    records = metric_records(folder, start)
     baseline = rank(records)
     metric_time = time.perf_counter() - t0
     sources = ["metrics"]
@@ -117,3 +122,82 @@ def dependencies(folder, start, service):
     links = pairs.groupby(["caller", "serviceName"]).duration.agg(["size", "median"]).nlargest(4, "size")
     return [dict(caller=a, callee=b, spans=int(row["size"]), median_duration=float(row["median"]))
             for (a, b), row in links.iterrows()]
+
+
+CATEGORIES = {
+    **PATTERNS, "null_reference": r"(?i)nullpointer|nullreference|nonetype",
+    "invalid_input": r"(?i)invalid argument|validation failed|illegalargument",
+    "serialization": r"(?i)unmarshal|deserialize|parse error",
+    "connection": r"(?i)connection (?:refused|reset)|unavailable",
+    "unimplemented": r"(?i)unimplemented|notimplemented",
+    "overflow": r"(?i)overflow|outofmemory",
+}
+VARIABLE = re.compile(r"https?://\S+|[0-9a-f]{8,}[-\w]*|\d+|\s+")
+
+
+def errors(path, start, names):
+    logs = pq.read_table(path, columns=["timestamp", "container_name", "message"],
+                         filters=[("timestamp", ">=", start-180), ("timestamp", "<", start+180)])
+    index = logs.select(["timestamp", "container_name"]).to_pandas()
+    index["service"] = index.container_name.map(normalize)
+    totals = index.groupby(["service", index.timestamp >= start]).size()
+    mask = pc.match_substring_regex(logs["message"], "|".join(CATEGORIES.values()))
+    hits = logs.filter(mask).to_pandas()
+    hits["service"] = hits.container_name.map(normalize)
+    output = {}
+    for service, group in hits.groupby("service"):
+        during = group.timestamp >= start
+        if not during.any():
+            continue
+        templates = group.message.map(lambda s: VARIABLE.sub(
+            lambda m: " " if m[0].isspace() else "#", s.lower()[:512]))
+        prior = set(templates[~during])
+        novel = Counter(templates[during])
+        repeated = [v for k, v in novel.items() if k not in prior and v >= 2]
+        categories = {}
+        for kind, pattern in CATEGORIES.items():
+            matched = group.message.str.contains(pattern.replace("(?i)(", "(?i)(?:"), regex=True)
+            counts = [int(matched[~during].sum()), int(matched[during].sum())]
+            if any(counts):
+                categories[kind] = counts
+        mentions = Counter()
+        for other in sorted(names - {service}):
+            count = int(group.message[during].str.contains(other, regex=False, case=False).sum())
+            if count:
+                mentions[other] = count
+        output[service] = dict(rows=[int(totals.get((service, b), 0)) for b in (False, True)],
+                               hits=[int((~during).sum()), int(during.sum())],
+                               first_seconds=int(group.timestamp[during].min()-start),
+                               categories=categories, mentions=dict(mentions.most_common(4)),
+                               repeated_new_lines=sum(repeated), new_templates=len(repeated))
+    return output
+
+
+def graph(path, start):
+    """Child start assigns the window. Discard ambiguous parents and within-service links."""
+    cols = ["traceID", "spanID", "parentSpanID", "serviceName", "startTimeMillis", "duration", "statusCode"]
+    spans = pd.read_parquet(path, columns=cols, filters=[
+        ("startTimeMillis", ">=", (start-90)*1000), ("startTimeMillis", "<", (start+90)*1000)])
+    spans = spans.dropna(subset=["traceID", "spanID", "serviceName"]).drop_duplicates(
+        ["traceID", "spanID"], keep=False)
+    spans["callee"] = spans.serviceName.map(normalize)
+    parents = spans[["traceID", "spanID", "callee"]].rename(
+        columns={"spanID": "parentSpanID", "callee": "caller"})
+    pairs = spans.merge(parents, on=["traceID", "parentSpanID"], validate="many_to_one")
+    pairs = pairs.loc[(pairs.caller != pairs.callee) & pairs.duration.notna()].copy()
+    pairs["bad"] = pairs.statusCode.notna() & ~pairs.statusCode.isin([0, 200])
+    pairs["during"] = pairs.startTimeMillis >= start*1000
+    edges = []
+    for (caller, callee), group in pairs.groupby(["caller", "callee"]):
+        periods = [group[~group.during], group[group.during]]
+        if periods[1].empty:
+            continue
+        sizes = list(map(len, periods))
+        p95 = [round(float(p.duration.quantile(.95)), 3) if len(p) else None for p in periods]
+        known = [int(p.statusCode.count()) for p in periods]
+        bad = [int(p.bad.sum()) for p in periods]
+        slowdown = max(0, math.log2(p95[1]/p95[0])) if min(sizes) >= 5 and min(p95) > 0 else 0
+        delta = max(0, bad[1]/known[1]-bad[0]/known[0]) if min(known) >= 5 else 0
+        edges.append(dict(caller=caller, callee=callee, spans=sizes, p95=p95,
+                          known=known, errors=bad, change=round(min(4, slowdown+delta*4), 3)))
+    return sorted(edges, key=lambda e: (-e["change"], -e["spans"][1]))

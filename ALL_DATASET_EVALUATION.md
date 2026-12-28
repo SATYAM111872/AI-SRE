@@ -1,57 +1,52 @@
-# RCAEval: metric-only baseline across all datasets
+# RCAEval baseline and agent comparison
 
-All 735 RCAEval cases were downloaded to `data/rcaeval/` and verified against `cases.parquet`. The downloaded Parquet files total about 3.44 GB. This evaluation uses the same metric-only ranker for every case: compare median values before and after the fault timestamp, score positive changes relative to normal variation, and rank services by their three strongest metric changes. It makes **zero model API calls** and does not use logs or traces.
+[All](#all) / [RE1](#re1) / [RE2](#re2) / [RE3](#re3) / [Agent comparison](AGENT_RESULTS.md)
 
-## Overall
+The same metric ranker runs on all nine datasets without API calls. It ranks each service by its three largest standardized metric increases after the known incident start. Each application contributes 125 RE1, 90 RE2 and 30 RE3 incidents.
 
-| Metric | Result |
-| --- | ---: |
-| Cases processed | 735/735; no processing errors |
-| Accuracy@1 | 80.54% (592/735) |
-| Accuracy@2 | 88.44% |
-| Accuracy@3 | 92.93% |
-| Accuracy@5 | 97.28% |
-| MRR@5 | 0.8697 |
-| Mean metric-ranking runtime | 0.071 s per case |
-| P95 metric-ranking runtime | 0.170 s per case |
+V1 and V2 share the baseline's metric observations. Each row covers the entire group of incidents. Unfinished systems stay pending until they cover every incident in that group.
 
-## By dataset
+<!-- rankings:start -->
 
-| Dataset | Cases | Accuracy@1 | Accuracy@3 | Accuracy@5 | MRR@5 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| RE1-OB | 125 | 80.00% | 96.00% | 100.00% | 0.8804 |
-| RE1-SS | 125 | 92.00% | 100.00% | 100.00% | 0.9573 |
-| RE1-TT | 125 | 82.40% | 92.00% | 99.20% | 0.8791 |
-| RE2-OB | 90 | 86.67% | 98.89% | 100.00% | 0.9269 |
-| RE2-SS | 90 | 87.78% | 97.78% | 98.89% | 0.9250 |
-| RE2-TT | 90 | 86.67% | 93.33% | 98.89% | 0.9043 |
-| RE3-OB | 30 | 50.00% | 66.67% | 76.67% | 0.5828 |
-| RE3-SS | 30 | 36.67% | 70.00% | 83.33% | 0.5556 |
-| RE3-TT | 30 | 43.33% | 70.00% | 83.33% | 0.5817 |
+## All
 
-By suite, Accuracy@1 is **84.80% on RE1**, **87.04% on RE2**, and **43.33% on RE3**. RE3's code-level faults are much harder for a method that sees only aggregate metric changes. The RE2-OB Accuracy@1 here matches the prior 90-case evaluation.
+| System | Correct / cases | Acc@1 | Acc@2 | Acc@3 | Acc@5 | MRR@5 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 592/735 | 80.54% | 88.44% | 92.93% | 97.28% | 0.8697 |
+| V1 | 599/735 | 81.50% | 90.07% | 94.01% | 98.50% | 0.8812 |
+| V2 | 602/735 | 81.90% | 90.34% | 94.15% | 97.96% | 0.8826 |
 
-## Fault types that expose the gap
+## RE1
 
-| Fault | Cases | Accuracy@1 |
-| --- | ---: | ---: |
-| CPU | 120 | 100.00% |
-| Memory | 120 | 100.00% |
-| Disk | 120 | 98.33% |
-| Socket | 45 | 97.78% |
-| Network delay | 120 | 64.17% |
-| Network loss | 120 | 61.67% |
-| RE3 F1 | 26 | 57.69% |
-| RE3 F2 | 13 | 76.92% |
-| RE3 F3 | 26 | 11.54% |
-| RE3 F4 | 19 | 26.32% |
-| RE3 F5 | 6 | 100.00% |
+| System | Correct / cases | Acc@1 | Acc@2 | Acc@3 | Acc@5 | MRR@5 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 318/375 | 84.80% | 92.00% | 96.00% | 99.73% | 0.9056 |
+| V1 | 318/375 | 84.80% | 92.00% | 96.00% | 99.73% | 0.9056 |
+| V2 | 318/375 | 84.80% | 92.00% | 96.00% | 99.73% | 0.9056 |
 
-## Interpretation and limits
+## RE2
 
-- RE1 is metrics only; RE2 and RE3 may also contain logs and traces, but this baseline intentionally ignores them. RE3 F3 and F4 are strong candidates for a retrieval-based or agentic investigation that reads log and trace evidence.
-- The ranker uses the benchmark's fault-injection timestamp to divide normal and faulty windows. This is appropriate for this controlled comparison, but a live system would need to estimate the incident start from an alert or telemetry.
-- The timing figures measure **metric reading and ranking only** on this computer. They are not comparable to the earlier RE2-OB end-to-end timings that also scanned logs and traces and optionally called Gemini.
-- RCAEval case folder names and `cases.parquet` encode the answer. The ranking function reads metric values and the timestamp; ground truth is used only to score its output. The evaluation does not establish that remediation recommendations are correct.
+| System | Correct / cases | Acc@1 | Acc@2 | Acc@3 | Acc@5 | MRR@5 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 235/270 | 87.04% | 93.33% | 96.67% | 99.26% | 0.9187 |
+| V1 | 233/270 | 86.30% | 92.96% | 97.04% | 99.63% | 0.9158 |
+| V2 | 240/270 | 88.89% | 95.93% | 98.52% | 99.63% | 0.9355 |
 
-Machine-readable results: `reports/all_baseline_cases.jsonl` and `reports/all_baseline_summary.json`. Recalculate with `python summarize_all_baseline.py`; rerun the ranker with `python evaluate_all_baseline.py`. Both commands are offline after downloading the data.
+## RE3
+
+| System | Correct / cases | Acc@1 | Acc@2 | Acc@3 | Acc@5 | MRR@5 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 39/90 | 43.33% | 58.89% | 68.89% | 81.11% | 0.5733 |
+| V1 | 48/90 | 53.33% | 73.33% | 76.67% | 90.00% | 0.6756 |
+| V2 | 44/90 | 48.89% | 66.67% | 73.33% | 85.56% | 0.6283 |
+
+<!-- rankings:end -->
+
+## How to interpret the scores
+
+- All cases receive equal weight. The combined table pools each application's incidents across suites.
+- RE1 has only metrics. This baseline also uses only metrics on RE2 and RE3, where some incidents have logs and traces. RE3 contains code-level faults.
+- The standalone baseline took 71 ms on average and 170 ms at the 95th percentile for metric reading and ranking. The agent runs also include other work, as described in the [investigation flow](flow.md).
+- Folder names and catalog labels stay outside the ranker. These scores measure service identification given a known start time. They do not evaluate alert detection or remediation.
+
+Run `python evaluate_all_baseline.py` to evaluate missing cases, or `python evaluate_all_baseline.py --summary-only` to refresh the tables from saved predictions. The per-case rankings and summary are in `reports/all_baseline_cases.jsonl` and `reports/all_baseline_summary.json`.

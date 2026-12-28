@@ -5,13 +5,13 @@ import hashlib
 import json
 import re
 import time
-import urllib.error
-import urllib.request
 from collections import Counter, defaultdict
 from pathlib import Path
 
 import pandas as pd
 import pyarrow.parquet as pq
+
+from gemini_transport import generate, keys
 
 
 DATA = Path(__file__).resolve().parent / "data" / "rcaeval"
@@ -169,19 +169,10 @@ def render_markdown(report):
 
 
 def gemini_key():
-    """Read only the first configured key; never copy it into a report or error."""
-    import os
-    value = os.environ.get("GEMINI_API_KEY", "")
-    if not value and Path(".env").exists():
-        for line in Path(".env").read_text(encoding="utf-8").splitlines():
-            match = re.match(r"^\s*GEMINI_API_KEY\s*=\s*(.*)$", line)
-            if match:
-                value = match.group(1).strip()
-                break
-    key = value.split(",")[0].strip().strip('"\'')
-    if not key:
+    configured = keys()
+    if not configured:
         raise RuntimeError("GEMINI_API_KEY is missing")
-    return key
+    return configured[0]
 
 
 def ask_gemini(report, model="gemini-3.5-flash-lite"):
@@ -205,22 +196,12 @@ def ask_gemini(report, model="gemini-3.5-flash-lite"):
             "coverage": report["coverage"]}, default=str)}]}],
         "generationConfig": {"responseMimeType": "application/json", "maxOutputTokens": 800, "temperature": 0}
     }
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    request = urllib.request.Request(url, data=json.dumps(payload).encode(),
-                                     headers={"Content-Type": "application/json", "x-goog-api-key": gemini_key()}, method="POST")
-    try:
-        with urllib.request.urlopen(request, timeout=45) as response:
-            body = json.load(response)
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"Gemini request failed with HTTP {exc.code}; check model access and quota") from None
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Gemini connection failed: {exc.reason}") from None
-    except TimeoutError:
-        raise RuntimeError("Gemini request timed out") from None
-    try:
-        answer = json.loads(body["candidates"][0]["content"]["parts"][0]["text"])
-    except (KeyError, IndexError, ValueError, TypeError) as exc:
-        raise RuntimeError("Gemini returned no usable JSON answer") from exc
+    reply = generate(model, gemini_key(), payload, timeout=45, include_usage=True)
+    if reply["status"] != "200":
+        raise RuntimeError(f"Gemini request failed ({reply['status']})")
+    answer = reply.get("answer")
+    if not isinstance(answer, dict):
+        raise RuntimeError("Gemini returned no usable JSON answer")
     if answer.get("top_service") not in {x["service"] for x in report["ranking"]}:
         raise RuntimeError("Gemini selected a service outside the supplied candidates")
     cited = answer.get("evidence_references", [])
@@ -231,17 +212,96 @@ def ask_gemini(report, model="gemini-3.5-flash-lite"):
             "evidence_references": cited,
             "uncertainty": str(answer.get("uncertainty", ""))[:500],
             "human_next_step": str(answer.get("human_next_step", ""))[:500],
-            "usage": body.get("usageMetadata", {})}
+            "usage": reply["usage"]}
+
+
+RESULTS = REPORTS / "re2_ob_evaluation.jsonl"
+
+
+def run_batch(args):
+    """Resume the original 90-case experiment, optionally with a single model vote per case."""
+    index = pd.read_parquet(DATA / "cases.parquet")
+    cases = index.loc[index.dataset == "RE2-OB", ["case", "root_cause_service", "inject_time"]]
+    if len(cases) != 90:
+        raise RuntimeError(f"Expected 90 RE2-OB cases, got {len(cases)}")
+    REPORTS.mkdir(exist_ok=True)
+    completed = {}
+    if RESULTS.exists():
+        for line in RESULTS.read_text(encoding="utf-8").splitlines():
+            row = json.loads(line)
+            completed[row["case"]] = row
+    with RESULTS.open("a", encoding="utf-8") as output:
+        for number, case in enumerate(cases.itertuples(index=False), 1):
+            if case.case in completed and (not args.gemini or completed[case.case].get("gemini_status") == "ok"):
+                continue
+            case_dir = DATA / case.case
+            if not case_dir.is_dir():
+                raise RuntimeError(f"Missing case folder: {case.case}")
+            started = time.perf_counter()
+            opaque_id = hashlib.sha256(case.case.encode()).hexdigest()[:12]
+            report = investigate(case_dir, int(case.inject_time), opaque_id)
+            names = [candidate["service"] for candidate in report["ranking"]]
+            baseline_rank = names.index(case.root_cause_service) + 1 if case.root_cause_service in names else None
+            row = {"case": case.case, "baseline_rank": baseline_rank,
+                   "gemini_rank": None, "gemini_status": "not_requested", "elapsed_seconds": None,
+                   "prompt_tokens": None, "output_tokens": None}
+            if args.gemini:
+                try:
+                    review = ask_gemini(report, args.model)
+                    # A Gemini review supplies a single top choice, so only rank 1 is observable.
+                    row["gemini_rank"] = 1 if review["top_service"] == case.root_cause_service else None
+                    row["gemini_status"] = "ok"
+                    row["prompt_tokens"] = review["usage"].get("promptTokenCount")
+                    row["output_tokens"] = review["usage"].get("candidatesTokenCount")
+                    report["gemini_review"] = review
+                except RuntimeError as exc:
+                    row["gemini_status"] = f"error: {exc}"
+            row["elapsed_seconds"] = round(time.perf_counter() - started, 3)
+            # Persist after each case for resumability. The report contains no ground-truth label.
+            (REPORTS / f"{opaque_id}.json").write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
+            output.write(json.dumps(row) + "\n")
+            output.flush()
+            completed[case.case] = row
+            print(f"{number}/90 {opaque_id}: baseline_rank={baseline_rank}, gemini={row['gemini_status']}, {row['elapsed_seconds']}s", flush=True)
+            if row["gemini_status"].startswith("error:"):
+                print("Stopped after Gemini error; completed results remain saved.", flush=True)
+                break
+            if args.gemini and number < 90:
+                time.sleep(max(args.delay, 0))
+    latest = list(completed.values())
+    # Gemini produces only a top choice; report its Accuracy@1 separately, not MRR or Accuracy@3.
+    gemini_done = [row for row in latest if row["gemini_status"] == "ok"]
+    ranks = [row["baseline_rank"] for row in latest if row["baseline_rank"] is not None]
+    total = len(latest)
+    baseline = dict(evaluated=len(ranks), total=total, coverage=len(ranks)/total if total else None,
+                    accuracy_at_1=ranks.count(1)/total if total else None,
+                    accuracy_at_3=sum(r <= 3 for r in ranks)/total if total else None,
+                    mrr=sum(1/r for r in ranks)/total if total else None)
+    summary = {"baseline": baseline,
+               "gemini": {"completed": len(gemini_done), "total": 90,
+                          "accuracy_at_1": sum(row["gemini_rank"] == 1 for row in gemini_done) / len(gemini_done) if gemini_done else None,
+                          "prompt_tokens": sum(row["prompt_tokens"] or 0 for row in gemini_done),
+                          "output_tokens": sum(row["output_tokens"] or 0 for row in gemini_done)},
+               "mean_elapsed_seconds": sum(row["elapsed_seconds"] for row in latest) / len(latest) if latest else None}
+    (REPORTS / "re2_ob_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(json.dumps(summary, indent=2), flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", help="RE2-OB case folder name")
+    parser.add_argument("case", nargs="?", help="RE2-OB case folder name")
+    parser.add_argument("--batch", action="store_true", help="Resume all 90 RE2-OB cases")
+    parser.add_argument("--delay", type=float, default=4.0, help="Seconds between batch requests")
     parser.add_argument("--score", action="store_true", help="Score completed ranking against hidden ground truth")
     parser.add_argument("--gemini", action="store_true", help="Ask Gemini to review the bounded, blind evidence once")
     parser.add_argument("--model", default="gemini-3.5-flash-lite", help="Gemini model ID for --gemini")
     args = parser.parse_args()
-    if not re.fullmatch(r"re2ob_[A-Za-z0-9_-]+", args.case):
+    if args.batch:
+        if args.case or args.score:
+            parser.error("--batch scores all 90 cases automatically. Omit the case name and --score.")
+        run_batch(args)
+        return
+    if not args.case or not re.fullmatch(r"re2ob_[A-Za-z0-9_-]+", args.case):
         parser.error("case must be an RE2-OB folder name")
     case_dir = DATA / args.case
     if not case_dir.is_dir():

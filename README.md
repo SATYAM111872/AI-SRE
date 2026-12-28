@@ -2,64 +2,85 @@
 
 When checkout slows down, several services can show higher latency at once. Which one should an engineer inspect first? This project ranks likely causes, lets a Gemini agent choose read-only telemetry queries on ambiguous incidents, and writes a report with measurements and a suggested diagnostic check.
 
-The hybrid agent identified the faulty service first in **599 of 735 incidents (81.50%)**. The strongest improvement was on RE3 code faults, where it identified **48 of 90** services compared with **39 of 90** for the statistical baseline.
+## Adaptive investigator (V2)
 
-| System | Accuracy@1 | Accuracy@3 | MRR@5 | P95 time |
-| --- | ---: | ---: | ---: | ---: |
-| Metric baseline | 80.54% | 92.93% | 0.8697 | 0.22 s |
-| Fixed multi-source ranker | 77.82% | 93.88% | 0.8604 | 1.08 s |
-| Hybrid agent | 81.50% | 94.01% | 0.8812 | 9.92 s |
+Start with [the V2 flow and commands](flow.md#adaptive-investigation-v2). Run `python compare_systems.py` after preparing and verifying the data to build offline scores and confidence estimates. Run `python gemini_agent.py` to write local reports. Only `--gemini` enables live requests. An unfinished Gemini review stays pending and resumes from the last saved round.
 
-The hybrid policy kept 572 local decisions, accepted 119 Gemini investigations and fell back to the baseline on 44 incidents. It corrected 19 errors and introduced 12. The paired 95% bootstrap interval for the overall change spans −0.95 to +2.85 percentage points. The observed gain is small and may vary on new incidents.
+The [agent results](AGENT_RESULTS.md#all) compare Baseline, V1 and V2 on the same incidents.
 
-The scores measure service identification. On 405 resource incidents, the agent matched both the service and primary fault indicator on only 144. The indicator is a hypothesis for an engineer to check. The [results](AGENT_RESULTS.md) include the evidence replay, confidence breakdown and timing limits.
+## System comparison
 
-## Investigation agent
+[All](#all) / [RE1](#re1) / [RE2](#re2) / [RE3](#re3) / [Evaluation notes](AGENT_RESULTS.md)
 
-The experiment compares the metric baseline, a fixed ranker that also scores logs and traces, and a hybrid agent. The agent keeps local decisions for clear resource signals and metrics-only cases. On other cases Gemini chooses queries, receives their results and ranks services. A failed review falls back to the baseline. All actions are recommendations for human review.
+**Baseline** ranks services using metric changes. **V1** adds a two-call Gemini investigation for ambiguous cases and uses the baseline if that review fails. **V2** adds dependency analysis, evidence-based reranking and an optional follow-up review. It saves unfinished cases for later.
 
-[Investigation flow and budgets](flow.md) · [Three-system evaluation](AGENT_RESULTS.md) · [Setup and download](#reproduce-the-benchmark)
+Each system receives a score only after it covers every case in that table. **Correct / cases** counts first-choice hits. Acc@k measures how often the faulty service appeared in the first k positions. MRR@5 gives zero to misses.
+
+<!-- rankings:start -->
+
+## All
+
+| System | Correct / cases | Acc@1 | Acc@2 | Acc@3 | Acc@5 | MRR@5 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 592/735 | 80.54% | 88.44% | 92.93% | 97.28% | 0.8697 |
+| V1 | 599/735 | 81.50% | 90.07% | 94.01% | 98.50% | 0.8812 |
+| V2 | 602/735 | 81.90% | 90.34% | 94.15% | 97.96% | 0.8826 |
+
+## RE1
+
+| System | Correct / cases | Acc@1 | Acc@2 | Acc@3 | Acc@5 | MRR@5 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 318/375 | 84.80% | 92.00% | 96.00% | 99.73% | 0.9056 |
+| V1 | 318/375 | 84.80% | 92.00% | 96.00% | 99.73% | 0.9056 |
+| V2 | 318/375 | 84.80% | 92.00% | 96.00% | 99.73% | 0.9056 |
+
+## RE2
+
+| System | Correct / cases | Acc@1 | Acc@2 | Acc@3 | Acc@5 | MRR@5 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 235/270 | 87.04% | 93.33% | 96.67% | 99.26% | 0.9187 |
+| V1 | 233/270 | 86.30% | 92.96% | 97.04% | 99.63% | 0.9158 |
+| V2 | 240/270 | 88.89% | 95.93% | 98.52% | 99.63% | 0.9355 |
+
+## RE3
+
+| System | Correct / cases | Acc@1 | Acc@2 | Acc@3 | Acc@5 | MRR@5 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 39/90 | 43.33% | 58.89% | 68.89% | 81.11% | 0.5733 |
+| V1 | 48/90 | 53.33% | 73.33% | 76.67% | 90.00% | 0.6756 |
+| V2 | 44/90 | 48.89% | 66.67% | 73.33% | 85.56% | 0.6283 |
+
+<!-- rankings:end -->
+
+## Reproduce the V1 investigation agent
+
+V1 keeps local decisions for clear resource signals and metrics-only cases. On other cases Gemini chooses queries, receives their results and ranks services. All actions are recommendations for human review.
+
+[Investigation flow and budgets](flow.md) · [Three-system evaluation](AGENT_RESULTS.md#original-benchmark-v1) · [Setup and download](#reproduce-the-benchmark)
 
 After downloading the data, prepare the offline comparisons and local incident reports.
 
 ```bash
 python prepare_cases.py
 python verify_evidence.py
-python gemini_agent.py
-python compare_systems.py
+python gemini_agent.py --original
+python compare_systems.py --original
 ```
 
 To try one live investigation, set `GEMINI_API_KEY` in a local `.env` file or your environment. This sends aggregated observations to Gemini and normally uses two requests. The second command updates the comparison from saved reports.
 
 ```bash
-python gemini_agent.py --gemini --case re3ob_adservice_f4_1
-python compare_systems.py
+python gemini_agent.py --original --gemini --case re3ob_adservice_f4_1
+python compare_systems.py --original
 ```
 
 Open `reports/investigation_v1/agent/149c53d5ed27.md` for the example. See [flow.md](flow.md#run-and-resume-locally) for the full batch and checkpoint instructions. Run `python -m unittest test_investigator` to check the tool loop offline.
 
 ## Metric baseline results
 
-The evaluation covers all nine [RCAEval](https://github.com/phamquiluan/RCAEval) datasets across Online Boutique, Sock Shop, and Train Ticket. All 735 cases completed without processing errors. The same ranking algorithm used metrics alone for every case.
+The [baseline report](ALL_DATASET_EVALUATION.md) covers Online Boutique, Sock Shop and Train Ticket in all nine [RCAEval](https://github.com/phamquiluan/RCAEval) datasets. The baseline identified all 120 CPU and 120 memory faults on the first guess. Network delay and packet loss accounted for 89 of its 143 misses.
 
-| Suite | Cases | Accuracy@1 | Accuracy@2 | Accuracy@3 | Accuracy@5 | MRR@5 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| RE1 | 375 | 84.80% | 92.00% | 96.00% | 99.73% | 0.9056 |
-| RE2 | 270 | 87.04% | 93.33% | 96.67% | 99.26% | 0.9187 |
-| RE3 | 90 | 43.33% | 58.89% | 68.89% | 81.11% | 0.5733 |
-| **Overall** | **735** | **80.54%** | **88.44%** | **92.93%** | **97.28%** | **0.8697** |
-
-**Accuracy@k** measures how often the service with the injected fault appears among the first *k* candidates. **MRR@5** averages the reciprocal of its rank, assigning zero when it falls outside the top five. Overall scores give each incident equal weight.
-
-In the original standalone run, reading metrics and ranking services took **71 ms on average** and **170 ms at the 95th percentile**. The comparison above times a separate run of the same ranker during shared feature preparation. Both baseline timings exclude downloads, log and trace scans, and Gemini requests.
-
-### Where the baseline struggles
-
-The baseline identified all 120 CPU faults and all 120 memory faults on the first guess. It was less reliable for network delay (77/120) and packet loss (74/120). Together, those two fault types account for **89 of the 143 first-choice errors**.
-
-RE3 contains code faults. The correct service ranked first in just 39 of 90 cases and fell outside the top five in 17. A reviewer restricted to the top five would miss those 17 cases even if it always chose correctly from the list.
-
-See the [full evaluation](ALL_DATASET_EVALUATION.md) for results by application and fault type.
+The standalone run took 71 ms on average and 170 ms at the 95th percentile. These timings cover metric reading and ranking.
 
 ## How the ranking works
 
@@ -87,17 +108,28 @@ Download the [RCAEval Parquet files](https://huggingface.co/datasets/phamquiluan
 ```bash
 python download_all_rcaeval.py
 python evaluate_all_baseline.py
-python summarize_all_baseline.py
 ```
 
-| Output | Contents |
-| --- | --- |
-| `reports/all_baseline_cases.jsonl` | One record per case with up to ten ranked services, the true service and its rank, elapsed time, and any processing error |
-| `reports/all_baseline_summary.json` | Overall scores, breakdowns by suite, dataset, and fault type, and a list of errors |
+- `reports/all_baseline_cases.jsonl` holds rankings, labels, timing and errors for each case.
+- `reports/all_baseline_summary.json` holds overall, suite, dataset and fault scores.
+
+The evaluator refreshes the summary automatically. To recalculate it from saved results alone, run `python evaluate_all_baseline.py --summary-only`.
+
+### Dataset contents
+
+Keep the original Parquet files under `data/rcaeval/`. To check the full download offline, run `python download_all_rcaeval.py --verify-only`. For the smaller 90-case experiment, use `python download_all_rcaeval.py --re2-ob`. Add `--verify-only` to check that subset locally. The full benchmark requires all nine datasets.
+
+- `cases.parquet` / Catalog of 735 cases with application, service, fault, onset and telemetry availability. Labels are reserved for scoring.
+- `inject_time.txt` / Incident start in Unix seconds for the before and after windows.
+- `metrics.parquet` / Timestamped resource, latency, error and workload measurements.
+- `logs.parquet` / Timestamped container messages and stack traces where available.
+- `traces.parquet` / Request spans with IDs, parent links, durations and statuses where available.
+
+RE1 has metrics only. Sock Shop lacks traces. The catalog indicates which files to expect for each case. Open [data_checker.ipynb](data_checker.ipynb) to inspect a sample. RCAEval supplies injected fault labels. Evaluating remediation advice would also require expert review or reference runbooks.
 
 The evaluator resumes from the JSONL file and skips every recorded case, including errors. For a fresh run after changing the ranking code, rename the existing JSONL file first. The summary requires 735 distinct cases.
 
-## Original single-case experiment
+## Original single-call experiment
 
 The [single-case CLI](sre_flow.py) supports RE2-OB cases. It adds log and trace summaries to the metric ranking and saves a Markdown report and a JSON report under `reports/`. Use `--score` to print the benchmark answer after the report is written.
 
@@ -118,3 +150,5 @@ python sre_flow.py re2ob_checkoutservice_cpu_1 --gemini --score
 This sends one request to Gemini with the ranked candidates, selected metric changes, and summaries of logs and traces. Gemini chooses one candidate and cites the supplied evidence. The script checks that the references exist. It does not verify every claim in the explanation.
 
 In a separate **90-case RE2-OB experiment**, Gemini 3.5 Flash Lite chose the correct service in **79/90 cases (87.78%)**. The local baseline got **78/90 (86.67%)**. The two agreed on 89 cases. Gemini corrected one error, and the experiment did not establish a broader accuracy gain.
+
+Use `python sre_flow.py --batch` for the 90-case offline run. Add `--gemini` to enable one request for each case without a successful review. Run `python compare_systems.py --re2-ob` to analyze saved predictions offline. Historical results remain in `reports/detailed_metrics.json`.

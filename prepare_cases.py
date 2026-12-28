@@ -2,13 +2,16 @@
 import argparse
 import hashlib
 import json
+import time
 
 import pandas as pd
 
+from investigator import needs_model
 from sre_flow import DATA, REPORTS
-from telemetry import extract
+from telemetry import errors, extract, graph
 
 ROOT = REPORTS / "investigation_v1"
+OUT = REPORTS / "investigation_v2"
 
 
 def case_id(name):
@@ -33,8 +36,22 @@ def cases():
     return catalog.sort_values("suite", ascending=False, kind="stable")
 
 
+def signals(folder, case, key):
+    path = OUT / "signals" / (key + ".json")
+    if path.exists():
+        return read(path)
+    start = case["start"]
+    t = time.perf_counter()
+    logs = errors(folder/"logs.parquet", start, set(case["multi"])) if "logs" in case["sources"] else {}
+    edges = graph(folder/"traces.parquet", start) if "traces" in case["sources"] else []
+    data = dict(logs=logs, edges=edges, seconds=time.perf_counter()-t)
+    save(path, data)
+    return data
+
+
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--signals", action="store_true", help="Precompute adaptive tools for routed cases")
     parser.add_argument("--refresh", action="store_true")
     parser.add_argument("--case", help="Prepare one indexed incident")
     args = parser.parse_args()
@@ -47,6 +64,8 @@ def main():
         key = case_id(row.case)
         path = ROOT / "features" / (key + ".json")
         if path.exists() and not args.refresh:
+            if args.signals and needs_model(case := read(path)):
+                signals(DATA / row.case, case, key)
             continue
         if args.refresh and any((ROOT / sub / path.name).exists() for sub in ["audit", "agent", "plans"]):
             parser.error("Archive the previous investigation_v1 directory before refreshing dependent results")
@@ -57,7 +76,10 @@ def main():
         start = int((folder / "inject_time.txt").read_text().strip())
         if start != row.inject_time:
             raise ValueError(f"Timestamp mismatch in {key}")
-        save(path, extract(folder, start))
+        case = extract(folder, start)
+        save(path, case)
+        if args.signals and needs_model(case):
+            signals(folder, case, key)
         if i % 15 == 0:
             print(i, row.dataset, flush=True)
 

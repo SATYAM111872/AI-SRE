@@ -1,15 +1,18 @@
-"""Score frozen outputs for three systems. No model requests or key access."""
+"""Score saved investigations offline and refresh the shared agent report."""
 import argparse
 from collections import Counter, defaultdict
 import hashlib
-from pathlib import Path
+import json
 
 import numpy as np
 import pandas as pd
 
-from gemini_agent import MODEL, ledger
-from investigator import add_uncertainty, diagnose, markdown, needs_model
-from prepare_cases import ROOT, DATA, cases, case_id, read, save
+from evaluate_all_baseline import REPORT, ranking_metrics, refresh_rankings, update_results
+from gemini_agent import MODEL, confidence_bin, ledger, local_result
+from investigator import add_uncertainty, diagnose, markdown, needs_model, observe, options, rerank, support
+from prepare_cases import DATA, OUT, ROOT, case_id, cases, read, save, signals
+from sre_flow import REPORTS
+from telemetry import errors, graph
 from verify_evidence import audit, replay_queries
 
 METHODS = ("baseline", "multi", "agent")
@@ -34,8 +37,7 @@ def measure(group):
     return dict(cases=len(group), correct=int(hits.sum()), errors=int((~hits).sum()), **classification(group),
                 resource_cases=len(comparable), resource_service_and_indicator_hits=int(indicator_hits.sum()),
                 tied_resource_indicators=int(comparable.tied.sum()),
-                **{f"accuracy_at_{k}": float((rank <= k).mean()) for k in (1, 2, 3, 5)},
-                mrr_at_5=float((1 / rank).where(rank <= 5, 0).mean()),
+                **ranking_metrics(rank),
                 evidence_facts=int(group.facts.sum()), verified_facts=int(group.verified.sum()),
                 fact_accuracy=float(group.verified.sum()/group.facts.sum()) if group.facts.sum() else None,
                 unsupported_fact_rate=float(1-group.verified.sum()/group.facts.sum()) if group.facts.sum() else None,
@@ -190,125 +192,27 @@ def summary(data, prices):
     return result
 
 
-def table(frame):
-    return "\n".join("| " + " | ".join(map(str, row)) + " |" for row in
-                     [frame[0], ["---"]*len(frame[0]), *frame[1:]])
-
-
 def write_report(data, result, path):
-    methods = [m for m in METHODS if m in result]
-    overall = [["System", "Cases", "Correct", "Acc@1", "Acc@3", "Acc@5", "MRR@5", "Mean (s)", "P95 (s)"]]
-    for m in methods:
-        a = result[m]["overall"]
-        overall.append([m, a["cases"], a["correct"], *[f"{a[f'accuracy_at_{k}']:.2%}" for k in [1, 3, 5]],
-                        f"{a['mrr_at_5']:.4f}", f"{a['mean_seconds']:.3f}", f"{a['p95_seconds']:.3f}"])
-    lines = ["# RCAEval investigation results", "",
-             "Baseline uses metric changes. Multi adds log and trace scores. Agent routes ambiguous incidents "
-             "with additional telemetry to Gemini and retains local decisions elsewhere.", "",
-             table(overall), "", "Accuracy@k counts a hit in the first k services. MRR@5 averages reciprocal rank "
-             "with zero for a miss. Each case has equal weight. [Method and limits](flow.md)", ""]
+    refresh_rankings(path, original=data)
+    lines = ["## Original benchmark (V1)", ""]
     if "agent" in result:
-        m = result["agent"]["overall"]
-        lines += [f"Agent coverage is {m['cases']}/735. Recorded modes are " +
-                  ", ".join(f"{v} {k}" for k,v in m["modes"].items()) + ".", ""]
-    for name, change in result["paired"].items():
-        lines += [f"On {change['paired']} matched incidents, {name} corrected {change['fixed']} baseline errors "
-                  f"and changed {change['regressed']} correct answers to wrong ones.", ""]
-    if "agent" in result:
-        paired_re3 = result["paired_by_suite"]["RE3"]["agent"]
-        lines += [f"On the {paired_re3['paired']} matched RE3 code faults the agent corrected "
-                  f"{paired_re3['fixed']} baseline errors and introduced {paired_re3['regressed']} errors.", ""]
-        intervals = [["Suite", "Service and fault groups", "Agent minus baseline @1", "95% bootstrap interval"]]
-        for suite, bounds in result["accuracy_change"].items():
-            if bounds:
-                intervals.append([suite, bounds["groups"], f"{100*bounds['change']:+.2f} pp",
-                                  f"{100*bounds['low']:+.2f} to {100*bounds['high']:+.2f} pp"])
-        if len(intervals) > 1:
-            lines += [table(intervals), "",
-                      "Changes are in percentage points. The paired bootstrap resamples groups of repeated "
-                      "service and fault combinations within each dataset 5,000 times with seed 42. "
-                      "These exploratory intervals reflect case mix and exclude model variation across runs.", ""]
-    if "gemini_subset" in result:
-        sub = result["gemini_subset"]
-        lines += ["## Cases with a completed Gemini investigation", "",
-                  f"On the same {sub['agent']['cases']} cases, first-choice accuracy was " +
-                  ", ".join(f"{sub[m]['accuracy_at_1']:.2%} for {m}" for m in methods) +
-                  ". This subset is selected by the routing rule and successful completion.", ""]
-    for field in ["suite", "dataset", "fault"]:
-        rows = [[field.capitalize(), "Cases"] + [m+" @1 / @3 / MRR@5" for m in methods]]
-        for label, group in data[data.method == "baseline"].groupby(field):
-            cells = [label, len(group)]
-            for m in methods:
-                s = result[m]["by_"+field].get(label)
-                cells.append(f"{s['accuracy_at_1']:.1%} / {s['accuracy_at_3']:.1%} / {s['mrr_at_5']:.3f}"
-                             if s and s["cases"] == len(group) else "incomplete")
-            rows.append(cells)
-        lines += ["## By "+field, "", table(rows), ""]
-    detail = [["System", "Macro precision", "Macro recall", "Macro F1", "Acc@2", "Median (s)", "Max (s)"]]
-    for m in methods:
-        a = result[m]["overall"]
-        detail.append([m, *[f"{a[v]:.3f}" for v in ["macro_precision","macro_recall","macro_f1"]],
-                       f"{a['accuracy_at_2']:.2%}", f"{a['median_seconds']:.3f}", f"{a['maximum_seconds']:.3f}"])
-    lines += ["## Classification and latency", "", table(detail), "",
-              "Macro averages give equal weight to each service present as a ground truth label. "
-              "Predictions outside that set count as misses.", ""]
-    if "agent" in result:
-        lines += ["## Agent routing", ""]
-        for mode, m in result["agent"]["by_mode"].items():
-            lines += [f"- {mode} processed {m['cases']} incidents at {m['accuracy_at_1']:.2%} Accuracy@1 "
-                      f"with {m['calls']} API attempts and {m['tool_calls']} executed queries."]
-        lines += ["", "Queries by tool — " + ", ".join(f"{k} ({n})" for k,n in result["tools"].items()), ""]
-        lines += [f"Replaying all {result['replayed_queries']} tool results in accepted agent reports "
-                  "reproduced their values. The query counts also include saved plans for rejected decisions.", ""]
-        if result["fallback_reasons"]:
-            lines += ["Fallback reasons — " + ", ".join(f"{k} ({n})" for k,n in result["fallback_reasons"].items()), ""]
-        confidence = [["Gemini confidence", "Cases", "Correct", "Accuracy@1"]]
-        for level, rows in data[data["mode"] == "gemini"].groupby("confidence"):
-            confidence.append([level, len(rows), int(rows.correct.sum()), f"{rows.correct.mean():.1%}"])
-        if len(confidence) > 1:
-            lines += [table(confidence), "", "Confidence is an ordinal model judgment. Review the observed accuracy before trusting it.", ""]
-    lines += ["## Evidence and usage", ""]
-    for m in methods:
-        s = result[m]["overall"]
-        lines.append(f"- {m} had {s['verified_facts']}/{s['evidence_facts']} primary observations match the "
-                     f"source files. {s['evidence_on_true_service']:.2%} of those observations concerned the labeled service.")
-    lines += ["", "For CPU, memory, disk and socket faults the primary indicator can be compared directly "
-              "with the injection. Both the top service and the indicator had to match.", ""]
-    for m in methods:
-        s = result[m]["overall"]
-        lines.append(f"- {m} matched both in {s['resource_service_and_indicator_hits']}/{s['resource_cases']} resource cases. "
-                     f"The primary signal tied with another in {s['tied_resource_indicators']} cases.")
-    lines += ["", "### Independent review of fault hypotheses", ""]
-    for m, review in result["hypothesis_review"].items():
-        rate = review["unsupported_rate"]
-        rate_text = f"{rate:.2%}" if rate is not None else "unmeasured"
-        lines.append(f"- {m} had {review['resolved']} resolved reviews out of {review['total']}. "
-                     f"The unsupported hypothesis rate is {rate_text}.")
-    u = result["usage"]
-    lines += ["", "A matching value can still support a wrong diagnosis. These checks cover numeric evidence "
-              "in the top service's evidence list. A semantic hallucination rate requires independent review of "
-              "the hypotheses and suggested actions.", "",
-              f"Gemini used {u['requests']} request attempts and {u['total_tokens']:,} reported tokens "
-              f"({u['input_tokens']:,} input and {u['output_tokens']:,} candidate output). "
-              f"Usage was unavailable for {u['missing_usage']} requests. Offline model cost is $0. "
-              "Actual Gemini charges are unavailable. With fully free requests the marginal API cost is $0 per incident.",
-              "", "Timings include local feature extraction. Completed Gemini decisions include tool time and pacing "
-              "waits. Fallback timing uses recorded API durations plus local extraction, excluding backoff, pacing and "
-              "tool time. Offline verification and earlier failed attempts on successful retries are excluded. "
-              "This is an exploratory benchmark with known incident start times.", ""]
-    if u["estimated_usd_per_incident"] is not None:
-        lines += [f"Estimated cost per agent incident at the supplied rates is USD {u['estimated_usd_per_incident']:.6f} "
-                  "for reported tokens.", ""]
-    if "agent" in result:
-        overall = result["agent"]["overall"]
-        lines += [f"Across {overall['cases']} investigations, the hybrid policy averaged "
-                  f"{overall['calls_per_incident']:.3f} API attempts and "
-                  f"{overall['per_case_tokens']:.1f} reported tokens per incident.", "",
-                  "API outcomes — " + ", ".join(f"{k} ({v})" for k,v in u["response_status"].items()), "",
-                  "Reproduce the measurements with the [local run instructions](flow.md#run-and-resume-locally). "
-                  "The detailed breakdown and predictions are saved in `reports/investigation_v1/metrics.json` "
-                  "and `reports/investigation_v1/comparisons.csv`.", ""]
-    path.write_text("\n".join(lines), encoding="utf8")
+        change = result["paired"]["agent"]
+        lines += [f"Across {change['paired']} matched incidents, V1 corrected {change['fixed']} "
+                  f"baseline errors and introduced {change['regressed']}.", ""]
+        bounds = result["accuracy_change"]["overall"]
+        if bounds:
+            lines += [f"The change in first-choice accuracy was {100*bounds['change']:+.2f} percentage "
+                      f"points. The paired 95% bootstrap interval was {100*bounds['low']:+.2f} to "
+                      f"{100*bounds['high']:+.2f} points.", ""]
+        usage = result["usage"]
+        lines += [f"V1 used {usage['requests']} API attempts and {usage['total_tokens']:,} reported tokens. "
+                  f"Usage was unavailable for {usage['missing_usage']} requests.", ""]
+        if usage["estimated_usd_per_incident"] is not None:
+            lines += [f"Estimated cost per incident at the supplied rates was "
+                      f"USD {usage['estimated_usd_per_incident']:.6f}.", ""]
+    lines += ["Run `python compare_systems.py --original` to refresh V1. Detailed metrics, usage, "
+              "evidence checks and review results remain in `reports/investigation_v1/metrics.json`."]
+    update_results("benchmark", "\n".join(lines), path)
 
 
 def render_incidents():
@@ -321,16 +225,247 @@ def render_incidents():
         path.with_suffix(".md").write_text(markdown(path.stem, case, report), encoding="utf8")
 
 
+def verify_report(folder, case, report, path):
+    checks = read(ROOT/"audit"/path)
+    if not audit(case, report) or not all(checks.get(r["id"]) for r in report["evidence"]):
+        raise ValueError(f"Failed evidence check for {path}")
+    if report["mode"] == "local":
+        return 0
+    if report["mode"] != "gemini":
+        raise ValueError(f"Unexpected route for {path}")
+    start = case["start"]
+    data = dict(logs=errors(folder/"logs.parquet", start, set(case["multi"]))
+                if "logs" in case["sources"] else {},
+                edges=graph(folder/"traces.parquet", start) if "traces" in case["sources"] else [])
+    scores = support(case, data)
+    _, menu = options(case, data, rerank(scores)[0])
+    ids = [q["tool_id"] for q in report["queries"]]
+    if (scores != report["scores"] or observe(folder, case, data, menu, ids) != report["queries"]
+            or rerank(scores, report["proposal"])[0][:5] != report["ranking"]):
+        raise ValueError(f"Failed replay for {path}")
+    return len(ids)
+
+
+def predictions(row):
+    path = case_id(row.case) + ".json"
+    case = read(ROOT/"features"/path)
+    ranks = {"Metrics": case["baseline"][:5]}
+    old = ROOT/"agent"/path
+    old = read(old) if old.exists() else {}
+    if old:
+        ranks["V1"] = old["ranking"]
+    bins = {}
+    if needs_model(case):
+        data = signals(DATA/row.case, case, case_id(row.case))
+        scores = support(case, data)
+        order, gap, _ = rerank(scores)
+        ranks["Evidence"] = order[:5]
+        bins["Evidence"] = confidence_bin("evidence", gap)
+        if old.get("mode") == "gemini":
+            proposal = old["ranking"][:len(old["decision"]["citations"])]
+            ranks["Saved vote"] = old["ranking"]
+            voted, gap, _ = rerank(scores, proposal)
+            ranks["Replay"] = voted[:5]
+            bins["Replay"] = confidence_bin("gemini", gap, proposal[0] == voted[0])
+    else:
+        local = local_result(case)
+        ranks["Evidence"] = local["ranking"]
+        bins["Evidence"] = local["confidence_bin"]
+    dest = OUT/"agent"/path
+    verified = 0
+    if dest.exists():
+        report = read(dest)
+        verified = verify_report(DATA/row.case, case, report, path)
+        ranks["V2 " + report["mode"]] = report["ranking"]
+    return ranks, bins, verified
+
+
+def calibrate(examples, groups):
+    """Exclude every repetition of the target scenario. Shrink sparse bins to the route rate."""
+    counts, excluded = defaultdict(Counter), defaultdict(Counter)
+    for key, bucket, hit in examples:
+        for name in (bucket, bucket.split("-")[0]):
+            counts[name].update(total=1, correct=int(hit))
+            excluded[groups[key], name].update(total=1, correct=int(hit))
+    tables = {}
+    for key, group in groups.items():
+        table = {}
+        for name in counts:
+            if "-" in name:
+                continue
+            parent = counts[name] - excluded[group, name]
+            if not parent["total"]:
+                continue
+            prior = (parent["correct"] + 1) / (parent["total"] + 2)
+            for agrees in (True, False):
+                for gap in (0, 1, 3):
+                    bucket = confidence_bin(name, gap, agrees)
+                    sample = counts.get(bucket, Counter()) - excluded[group, bucket]
+                    n = sample["total"]
+                    table[bucket] = dict(n=n, route_n=parent["total"],
+                                         probability=round((sample["correct"] + 10*prior)/(n+10), 6))
+        tables[key] = table
+    return tables
+
+
+def calibration_metrics(frame):
+    brier = ((frame.hit-frame.p)**2).mean()
+    ece = sum(len(g)*abs(g.hit.mean()-g.p.mean()) for _, g in frame.groupby((frame.p*10).astype(int)))
+    return brier, ece/len(frame)
+
+
+def evaluate_adaptive():
+    rows, examples, groups = [], [], {}
+    verified = 0
+    for row in cases().itertuples(index=False):
+        ranks, bins, checked = predictions(row)
+        verified += checked
+        key = case_id(row.case)
+        truth = row.root_cause_service
+        groups[key] = row.dataset, truth, row.fault
+        for system, ranking in ranks.items():
+            rank = ranking.index(truth)+1 if truth in ranking else 0
+            bucket = bins.get(system)
+            if bucket:
+                examples.append((key, bucket, rank == 1))
+            rows.append(dict(key=key, suite=row.suite, dataset=row.dataset, fault=row.fault,
+                             system=system, top=ranking[0], rank=rank, hit=int(rank == 1),
+                             rr=1/rank if rank else 0, bucket=bucket))
+    calibration = calibrate(examples, groups)
+    save(OUT/"calibration.json", calibration)
+    for record in rows:
+        record["p"] = calibration[record["key"]].get(record["bucket"], {}).get("probability")
+    frame = pd.DataFrame(rows)
+    frame.to_csv(OUT/"comparisons.csv", index=False)
+    lines = ["## Adaptive investigation (V2)", ""]
+    breakdown = []
+    for system, group in frame.groupby("system", sort=False):
+        for category in ("all", "suite", "dataset", "fault"):
+            for label, part in ([("All", group)] if category == "all" else group.groupby(category)):
+                stats = ranking_metrics(part["rank"])
+                acc = [stats[f"accuracy_at_{k}"] for k in (1, 2, 3, 5)]
+                breakdown.append([system, category, label, len(part), *acc, part.rr.mean()])
+    pd.DataFrame(breakdown, columns=["system", "by", "group", "n", "acc1", "acc2", "acc3", "acc5",
+                                    "mrr5"]).to_csv(OUT/"breakdown.csv", index=False)
+    # Keep calibration diagnostics available without mixing them into the system comparison.
+    for system, group in frame.dropna(subset=["p"]).groupby("system"):
+        brier, ece = calibration_metrics(group)
+        print(f"{system} calibration over {len(group)} cases, Brier {brier:.4f}, ECE {ece:.2%}")
+    ledger = OUT/"requests.jsonl"
+    events = [json.loads(line) for line in ledger.read_text().splitlines()] if ledger.exists() else []
+    starts = sum(e["event"] == "start" for e in events)
+    responses = [e for e in events if e["event"] == "end"]
+    n = frame.system.str.startswith("V2 ").sum()
+    lines += [f"{n} of {len(groups)} V2 reports complete. {len(groups)-n} outstanding. "
+              f"{starts} API attempts, {sum(e['status']=='200' for e in responses)} valid responses "
+              f"and {sum(e.get('tokens') or 0 for e in responses)} reported tokens. "
+              "No monetary cost is inferred from token counts.", "",
+              f"All {n} completed V2 reports passed citation and measurement checks. "
+              f"All {verified} live tool results matched a local replay from the source files. "
+              "This checks reproducibility, not whether an inferred cause is correct.", "",
+              "Run `python compare_systems.py` to regenerate these tables. Per-case results and "
+              "dataset and fault breakdowns are in reports/investigation_v2/.", ""]
+    refresh_rankings(REPORT, adaptive=frame)
+    update_results("adaptive", "\n".join(lines))
+    print("\n".join(lines))
+
+
+def evaluate_re2_ob():
+    """Score the original one-call RE2-OB experiment from its saved predictions."""
+    index = pd.read_parquet(DATA / "cases.parquet")
+    index = index[index.dataset == "RE2-OB"].set_index("case")
+    attempts = [json.loads(line) for line in (REPORTS/"re2_ob_evaluation.jsonl").read_text(encoding="utf8").splitlines()]
+    saved = {row["case"]: row for row in attempts}
+    records = []
+    for case, label in index.iterrows():
+        if case not in saved:
+            continue
+        opaque = case_id(case)
+        report = read(REPORTS / f"{opaque}.json")
+        ranking = [item["service"] for item in report["ranking"]]
+        review = report.get("gemini_review")
+        refs = {item["reference"] for candidate in report["ranking"] for item in candidate["evidence"]}
+        refs.update(item["reference"] for item in report["trace_summary"][:5])
+        refs.update(item["reference"] for item in report["log_summary"][:5])
+        cited = review.get("evidence_references", []) if review else []
+        records.append({"case": case, "fault": label.fault, "truth": label.root_cause_service,
+                        "baseline_top": ranking[0] if ranking else None,
+                        "baseline_rank": ranking.index(label.root_cause_service) + 1 if label.root_cause_service in ranking else None,
+                        "gemini_top": review.get("top_service") if review else None,
+                        "gemini_correct": review.get("top_service") == label.root_cause_service if review else None,
+                        "citations": len(cited), "valid_citations": sum(ref in refs for ref in cited),
+                        "elapsed_seconds": saved[case]["elapsed_seconds"],
+                        "prompt_tokens": saved[case].get("prompt_tokens"),
+                        "output_tokens": saved[case].get("output_tokens")})
+    df = pd.DataFrame(records)
+    if df.empty:
+        raise RuntimeError("No saved cases")
+    gemini = df[df.gemini_top.notna()]
+    rank = df.baseline_rank
+
+    def top_choice(group, field):
+        if group.empty:
+            return None
+        sample = group.assign(prediction=group[field], correct=group.truth == group[field])
+        return dict(correct=int(sample.correct.sum()), accuracy=float(sample.correct.mean()),
+                    **classification(sample))
+
+    def by(field):
+        return {name: dict(cases=len(group), baseline_accuracy_at_1=float((group.baseline_rank == 1).mean()),
+                           gemini_accuracy_at_1=float(group.gemini_correct.mean()) if group.gemini_top.notna().any() else None)
+                for name, group in df.groupby(field)}
+
+    values = {
+        "cases_completed": len(df), "cases_expected": len(index), "gemini_completed": len(gemini),
+        "baseline": {
+            **ranking_metrics(rank),
+            "mean_rank_when_found": float(rank.mean()) if rank.notna().any() else None},
+        "gemini": {"accuracy_at_1": float(gemini.gemini_correct.mean()) if len(gemini) else None,
+                   "citations_total": int(gemini.citations.sum()),
+                   "citation_reference_validity": float(gemini.valid_citations.sum() / gemini.citations.sum()) if gemini.citations.sum() else None,
+                   "prompt_tokens_total": int(gemini.prompt_tokens.fillna(0).sum()),
+                   "output_tokens_total": int(gemini.output_tokens.fillna(0).sum())},
+        "runtime_seconds": {"mean": float(df.elapsed_seconds.mean()), "median": float(df.elapsed_seconds.median()),
+                            "p95": float(np.percentile(df.elapsed_seconds, 95)), "max": float(df.elapsed_seconds.max())},
+        "by_fault": by("fault"), "by_service": by("truth")}
+    values["baseline"]["classification"] = top_choice(df, "baseline_top")
+    values["gemini"]["classification"] = top_choice(gemini, "gemini_top")
+    values["comparison"] = {
+        "same_top_choice": int((gemini.baseline_top == gemini.gemini_top).sum()),
+        "gemini_fixed_baseline_error": int(((gemini.baseline_top != gemini.truth) & (gemini.gemini_top == gemini.truth)).sum()),
+        "gemini_changed_correct_baseline": int(((gemini.baseline_top == gemini.truth) & (gemini.gemini_top != gemini.truth)).sum())}
+    values["gemini"]["request_attempts"] = sum(row["gemini_status"] != "not_requested" for row in attempts)
+    values["gemini"]["failed_attempts"] = sum(row["gemini_status"].startswith("error:") for row in attempts)
+    runtime_path = REPORTS / "baseline_runtime.json"
+    if runtime_path.exists():
+        values["baseline_runtime_seconds"] = json.loads(runtime_path.read_text(encoding="utf-8"))
+    save(REPORTS/"detailed_metrics.json", values)
+    df.to_csv(REPORTS / "case_metrics.csv", index=False)
+    print(json.dumps(values, indent=2))
+
+
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--rates", nargs=2, type=float, metavar=("INPUT", "OUTPUT"), help="USD per million tokens")
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--re2-ob", action="store_true", help="Analyze the original 90 single-call reports")
+    mode.add_argument("--original", action="store_true", help="Score the original three-system benchmark")
+    parser.add_argument("--rates", nargs=2, type=float, metavar=("INPUT", "OUTPUT"),
+                        help="Original benchmark USD per million tokens")
     args = parser.parse_args()
+    if args.re2_ob:
+        if args.rates:
+            parser.error("--rates applies to the original 735-case benchmark")
+        evaluate_re2_ob()
+        return
+    if not args.original and args.rates is None:
+        evaluate_adaptive()
+        return
     frame = pd.DataFrame(observations())
     result = summary(frame, args.rates)
     render_incidents()
     save(ROOT/"metrics.json", result)
     frame.to_csv(ROOT/"comparisons.csv", index=False)
-    write_report(frame, result, Path(__file__).with_name("AGENT_RESULTS.md"))
+    write_report(frame, result, REPORT)
     for m in METHODS:
         if m in result:
             print(m, result[m]["overall"])

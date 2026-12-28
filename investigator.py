@@ -1,5 +1,6 @@
 """Bounded tool selection, evidence validation and incident reporting."""
-from collections import Counter
+from collections import Counter, defaultdict
+import math
 import re
 
 import pandas as pd
@@ -134,6 +135,140 @@ def validate(case, queries, answer):
                 citations=ids, query=q["id"], confidence=confidence)
 
 
+def support(case, data):
+    """Keep metrics as a prior. Limit the influence of correlated log and trace events."""
+    by_service = defaultdict(list)
+    for r in view(case).values():
+        by_service[r["service"]].append(r)
+    scores = {}
+    for name, records in by_service.items():
+        prior = 0
+        if name in case["baseline"]:
+            prior = 4 / (1 + case["baseline"].index(name))
+        weights = {r["source"]: r["weight"] for r in records}
+        resource = max((r["weight"] for r in records if r["indicator"] in RESOURCE), default=0)
+        metric = prior + weights.get("metrics", 0)*.15 + resource*.35
+        log = data["logs"].get(name)
+        logs = .12 * weights.get("logs", 0)
+        if log and min(log["rows"]) >= 5:
+            before, after = log["rows"]
+            delta = log["hits"][1]/after - log["hits"][0]/before
+            if delta > 0:
+                specific = any(a == 0 and b >= 2 for k, (a, b) in log["categories"].items()
+                               if k in {"exception", "null_reference", "serialization",
+                                        "invalid_input", "overflow", "unimplemented"})
+                logs += min(1, math.log2(1 + 100*delta)/4)
+                logs += 2.5 * specific + min(1, log["repeated_new_lines"]/5)
+                if log["mentions"]:
+                    logs *= .75
+        incoming = max((e["change"] for e in data["edges"] if e["callee"] == name), default=0)
+        outgoing = max((e["change"] for e in data["edges"] if e["caller"] == name), default=0)
+        trace = .12 * weights.get("traces", 0) + .5*incoming - .25*outgoing
+        scores[name] = dict(metric=round(metric, 3), logs=round(logs, 3), traces=round(trace, 3))
+    return scores
+
+
+def rerank(scores, proposal=()):
+    """A model vote can resolve a close contest, but can't override a large evidence gap."""
+    totals = {s: round(sum(parts.values()) + (3 / (1+proposal.index(s)) if s in proposal else 0), 3)
+              for s, parts in scores.items()}
+    order = sorted(totals, key=totals.get, reverse=True)
+    gap = totals[order[0]] - (totals[order[1]] if len(order) > 1 else 0)
+    # Only promote the winner. Preserve Gemini's alternatives before filling unseen slots.
+    if proposal:
+        order = list(dict.fromkeys([order[0], *(s for s in proposal if s in totals), *order]))
+    return order, round(gap, 3), totals
+
+
+def options(case, data, order):
+    """One verified observation per service and a finite menu of applicable tool requests."""
+    records = list(view(case).values())
+    observations, menu = [], {}
+    for name in order:
+        candidates = [r for r in records if r["service"] == name]
+        strongest = max(candidates, key=lambda r: r["weight"])
+        observations.append(strongest)
+        available = []
+        if name in data["logs"]:
+            available.append("errors")
+        if any(name in (e["caller"], e["callee"]) for e in data["edges"]):
+            available.append("calls")
+        if name in case["baseline"]:
+            available.append("window")
+        for tool in available:
+            menu[f"T{len(menu)+1}"] = dict(service=name, tool=tool)
+    return observations, menu
+
+
+def choose(menu, order, requested, previous=(), limit=5):
+    """Reserve space for competing services, then diversify the measurements."""
+    if (not isinstance(requested, list) or len(requested) > 3 or
+            any(not isinstance(i, str) or i not in menu for i in requested)):
+        raise ValueError("invalid tool ID")
+    seen = {q["tool_id"] for q in previous}
+    chosen = list(dict.fromkeys(i for i in requested if i not in seen))
+    for name in order[:2]:
+        if len(chosen) >= limit:
+            break
+        if any(menu[i]["service"] == name for i in seen | set(chosen)):
+            continue
+        candidate = next((i for i, spec in menu.items() if spec["service"] == name), None)
+        if candidate:
+            chosen.append(candidate)
+    for tool in ("calls", "errors", "window"):
+        if len(chosen) >= limit or any(menu[i]["tool"] == tool for i in chosen):
+            continue
+        candidate = next((i for i, spec in menu.items() if spec["tool"] == tool and i not in seen), None)
+        if candidate:
+            chosen.append(candidate)
+    for name in order:
+        for i, spec in menu.items():
+            if len(chosen) >= limit:
+                return chosen
+            if spec["service"] == name and i not in seen and i not in chosen:
+                chosen.append(i)
+    return chosen
+
+
+def observe(folder, case, data, menu, ids, offset=0):
+    output = []
+    for n, i in enumerate(ids, offset+1):
+        spec = menu[i]
+        name = spec["service"]
+        if spec["tool"] == "calls":
+            result = [e for e in data["edges"] if name in (e["caller"], e["callee"])][:4]
+        elif spec["tool"] == "errors":
+            result = data["logs"][name]
+        else:
+            result = metric_window(folder, case["start"], name)
+        output.append(dict(id=f"Q{n}", tool_id=i, **spec, result=result))
+    return output
+
+
+def parse_vote(answer, observations, queries):
+    if not isinstance(answer, dict):
+        raise ValueError("invalid vote")
+    refs = {r["id"]: r["service"] for r in observations}
+    ids = answer.get("ranking")
+    if not isinstance(ids, list) or not 1 <= len(ids) <= 5 or any(
+            not isinstance(i, str) or i not in refs for i in ids):
+        raise ValueError("invalid evidence")
+    if answer.get("query") not in [q["id"] for q in queries]:
+        raise ValueError("invalid query")
+    if answer.get("confidence") not in ("low", "medium", "high"):
+        raise ValueError("invalid confidence")
+    return list(dict.fromkeys(refs[i] for i in ids))
+
+
+def followup(menu, queries, order, proposal, gap, confidence):
+    if proposal[0] == order[0] and gap >= 2 and confidence == "high":
+        return []
+    targets = list(dict.fromkeys([proposal[0], *order[:2], *proposal[1:3]]))
+    used = {q["tool_id"] for q in queries}
+    return [i for name in targets for i, spec in menu.items()
+            if name == spec["service"] and i not in used][:3]
+
+
 def add_uncertainty(case, result):
     """Preserve the original ranking and disclose any ambiguous primary indicator."""
     if not result.get("evidence"):
@@ -202,13 +337,41 @@ def markdown(key, case, result):
             if "first_unix" in r:
                 stamp = pd.to_datetime(r["first_unix"], unit="s", utc=True)
                 lines.append(f"  First matching incident log at {stamp}.")
+        if "model_vote" in result:
+            lines += ["", "## Evidence-based ranking", "",
+                      f"Gemini proposed {result['proposal'][0]} and cited {result['model_vote']['query']}. "
+                      f"The combined ranking selected {result['ranking'][0]} after {result['rounds']} calls "
+                      "(excluding retries).", "",
+                      "| Service | Metrics | Logs | Traces | Total including model vote |",
+                      "| --- | ---: | ---: | ---: | ---: |"]
+            for name in result["ranking"]:
+                parts = result["scores"][name]
+                lines.append(f"| {name} | {parts['metric']} | {parts['logs']} | {parts['traces']} | "
+                             f"{result['totals'][name]} |")
         if result.get("queries"):
             lines += ["", "## Follow-up observations", ""]
             for q in result["queries"]:
                 selected = " (cited in decision)" if q["id"] == result["decision"]["query"] else ""
+                if "model_vote" in result:
+                    selected = " (cited by Gemini)" if q["id"] == result["model_vote"]["query"] else ""
                 lines += [f"**{q['id']}** {q['tool']} for {q['service']}{selected}", ""]
                 obs = q["result"]
-                if q["tool"] == "calls":
+                if "tool_id" in q and q["tool"] == "calls":
+                    lines += ["Before and after onset, 90 seconds per side. Durations use source units.", ""]
+                    for edge in obs:
+                        lines.append(f"- {edge['caller']} to {edge['callee']} had {edge['spans']} spans, "
+                                     f"p95 {edge['p95']} and {edge['errors']} nonzero statuses "
+                                     f"among {edge['known']} known statuses.")
+                elif "tool_id" in q and q["tool"] == "errors":
+                    lines += [f"Matched {obs['hits']} of {obs['rows']} lines before and after onset "
+                              f"(180 seconds each). Previously unseen repeating templates numbered "
+                              f"{obs['new_templates']} across {obs['repeated_new_lines']} lines. First match at "
+                              f"+{obs['first_seconds']} seconds.", ""]
+                    for kind, counts in obs["categories"].items():
+                        lines.append(f"- {kind} changed from {counts[0]} to {counts[1]}.")
+                    for name, count in obs["mentions"].items():
+                        lines.append(f"- {count} incident error lines mention {name}.")
+                elif q["tool"] == "calls":
                     lines += [f"- {link['caller']} → {link['callee']} with {link['spans']} linked spans "
                               f"and median duration {link['median_duration']} in source units." for link in obs]
                     if not obs:
@@ -236,4 +399,10 @@ def markdown(key, case, result):
     lines += ["", "## Next human check", "", result.get("uncertainty", ""), "",
               result["recommended_action"], "",
               "Confidence is qualitative. A dependency can cause the same symptoms.", ""]
+    if "calibration" in result:
+        estimate = result["calibration"]
+        lines[-2] = (f"Estimated top-choice accuracy {estimate['probability']:.1%} from "
+                     f"{estimate['n']} similar cases, smoothed toward the average of "
+                     f"{estimate['route_n']} historical decisions on this route."
+                     if estimate else "No comparable calibration data available.")
     return "\n".join(lines)
