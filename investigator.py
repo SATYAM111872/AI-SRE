@@ -12,6 +12,8 @@ from telemetry import PATTERNS, RESOURCE, dependencies, normalize, propagation, 
 
 TOOLS = {"metrics": "window", "logs": "errors", "traces": "calls"}
 ACTIONS = {
+    "memory_pulse": "Compare rollout and restart times with the memory peak and check process health.",
+    "cpu_coverage": "Check pod health and exporter availability before inferring a service outage.",
     "cpu": "Compare CPU limits and throttling with workload and profile hot processes.",
     "mem": "Check container memory limits, heap growth and recent restarts.",
     "diskio": "Inspect disk queue depth, free space and I/O wait.",
@@ -26,6 +28,8 @@ ACTIONS = {
 
 
 def view(case):
+    if case.get("expanded"):
+        return {r["id"]: r for r in case["evidence"]}
     # Include the strongest observations per source even outside the metric shortlist.
     selected = []
     for source, count in (("metrics", 7), ("logs", 5), ("traces", 5)):
@@ -327,7 +331,7 @@ def diagnose(case, decision=None, queries=(), method="multi"):
     top = ranking[0]
     pool = [r for r in case["evidence"] if r["service"] == top
             and (method != "baseline" or r["source"] == "metrics")]
-    pool.sort(key=lambda r: -r["weight"])
+    pool.sort(key=lambda r: ("values" not in r, -r["weight"]))
     if decision:
         primary = view(case)[decision["citations"][0]]
         pool = [primary] + [r for r in pool if r != primary]
@@ -341,7 +345,9 @@ def diagnose(case, decision=None, queries=(), method="multi"):
     # Generate observed facts from stored measurements. Keep interpretation explicitly hypothetical.
     return add_uncertainty(case, dict(ranking=ranking[:5], root_cause_service=top,
                 root_cause_indicator=pool[0]["indicator"], confidence=confidence,
-                fault_hypothesis={"cpu": "CPU pressure", "mem": "memory pressure", "diskio": "disk activity",
+                fault_hypothesis={"memory_pulse": "transient memory spike or process replacement",
+                                  "cpu_coverage": "loss of process or monitoring coverage",
+                                  "cpu": "CPU pressure", "mem": "memory pressure", "diskio": "disk activity",
                                   "socket": "socket pressure", "latency": "request slowdown",
                                   "workload": "traffic change", "nonzero_status": "request failures"}.get(
                                       indicator, f"{indicator} in service logs"),
@@ -361,6 +367,11 @@ def markdown(key, case, result):
                   f"Hypothesis — {result['fault_hypothesis']} ({result['confidence']} confidence)",
                   "", "Candidates in order — " + ", ".join(result["ranking"]), "", "## Evidence", ""]
         for r in result["evidence"]:
+            if "values" in r:
+                measure = ("memory (previous 120s median, first 120s p95, incident median)"
+                           if r["indicator"] == "memory_pulse" else "CPU sample coverage (before, after)")
+                lines.append(f"- [{r['id']}] {r['service']} {measure} measured {r['values']} in `metrics.parquet`.")
+                continue
             if "before" in r:
                 change = f"{r['before']} to {r['after']}"
             else:

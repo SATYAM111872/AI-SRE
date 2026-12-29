@@ -340,7 +340,7 @@ def evaluate_adaptive():
     # Preserve fresh V3 rows when refreshing older runs.
     if (OUT/"comparisons.csv").exists():
         saved = pd.read_csv(OUT/"comparisons.csv", dtype={"key": str})
-        frame = pd.concat([frame, saved[saved.system.isin(["V3", "V4"])]], ignore_index=True)
+        frame = pd.concat([frame, saved[saved.system.isin(["V3", "V4", "V5"])]], ignore_index=True)
     frame.to_csv(OUT/"comparisons.csv", index=False)
     lines = ["## Adaptive investigation (V2)", ""]
     breakdown = []
@@ -373,6 +373,54 @@ def evaluate_adaptive():
     refresh_rankings(REPORT, adaptive=frame)
     update_results("adaptive", "\n".join(lines))
     print("\n".join(lines))
+
+
+def evaluate_profile(version):
+    """Compare saved decisions with the statistical prior on identical incident IDs."""
+    output = OUT/version
+    records = []
+    for row in cases().itertuples(index=False):
+        key = case_id(row.case)
+        path = output/"agent"/(key+".json")
+        if not path.exists():
+            continue
+        report = read(path)
+        order = report["ranking"]
+        prior = report["statistical_order"]
+        first = report.get("initial", prior)
+        if report["mode"] == "gemini":
+            rounds = read(output/"rounds"/path.name)
+            for vote in report["reviews"]:
+                if vote["role"] not in rounds:
+                    raise ValueError(f"Missing model decision for {key}")
+            if (rounds[report["reviews"][-1]["role"]]["ranking"] != order
+                    or rounds[report["reviews"][0]["role"]]["ranking"] != first):
+                raise ValueError(f"Model vote mismatch for {key}")
+        elif report["mode"] != "local" or order != prior:
+            raise ValueError(f"Unexpected route or ranking for {key}")
+        truth = row.root_cause_service
+        records.append(dict(key=key, route=report["mode"], suite=row.suite, fault=row.fault,
+                            method=report["statistical_method"], prior=prior[0] == truth,
+                            initial=first[0] == truth, final=order[0] == truth,
+                            seconds=report["run_seconds"]))
+    frame = pd.DataFrame(records)
+    if frame.empty:
+        raise ValueError(f"No reports for {version}")
+    print(f"{version.upper()} completed {len(frame)}/735")
+    print(frame.groupby(["route", "suite"])[["prior", "initial", "final"]].sum())
+    for name, part in [("All", frame), *frame.groupby("route")]:
+        print(f"{name} {part.final.sum()}/{len(part)} ({part.final.mean():.2%}), "
+              f"median {part.seconds.median():.2f}s, p95 {part.seconds.quantile(.95):.2f}s")
+        for step in ("prior", "initial"):
+            fixed = (~part[step] & part.final).sum()
+            lost = (part[step] & ~part.final).sum()
+            print(f"Compared with {step}, fixed {fixed}, regressed {lost}")
+    print("Errors by fault", frame[~frame.final].fault.value_counts().to_dict())
+    path = output/"requests.jsonl"
+    events = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    print("API attempts", sum(e["event"] == "start" for e in events),
+          Counter(e["status"] for e in events if e["event"] == "end"),
+          "reported tokens", sum(e.get("tokens") or 0 for e in events))
 
 
 def evaluate_re2_ob():
@@ -452,11 +500,15 @@ def evaluate_re2_ob():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--profile", choices=["v5"], help="Check the saved V5 model votes against the statistical prior")
     mode.add_argument("--re2-ob", action="store_true", help="Analyze the original 90 single-call reports")
     mode.add_argument("--original", action="store_true", help="Score the original three-system benchmark")
     parser.add_argument("--rates", nargs=2, type=float, metavar=("INPUT", "OUTPUT"),
                         help="Original benchmark USD per million tokens")
     args = parser.parse_args()
+    if args.profile:
+        evaluate_profile(args.profile)
+        return
     if args.re2_ob:
         if args.rates:
             parser.error("--rates applies to the original 735-case benchmark")

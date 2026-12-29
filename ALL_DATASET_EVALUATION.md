@@ -25,6 +25,7 @@ Across 735 incidents, Acc@1 rose from 592 to 637 correct (86.67%). The method fi
 | V2 | 602/735 | 81.90% | 90.34% | 94.15% | 97.96% | 0.8826 |
 | V3 | 638/735 | 86.80% | 91.56% | 94.15% | 97.96% | 0.9093 |
 | V4 | 641/735 | 87.21% | 91.02% | 94.01% | 98.64% | 0.9120 |
+| V5 | 699/735 | 95.10% | 97.41% | 98.10% | 99.46% | 0.9678 |
 
 ## RE1
 
@@ -35,6 +36,7 @@ Across 735 incidents, Acc@1 rose from 592 to 637 correct (86.67%). The method fi
 | V2 | 318/375 | 84.80% | 92.00% | 96.00% | 99.73% | 0.9056 |
 | V3 | 345/375 | 92.00% | 94.67% | 96.00% | 98.67% | 0.9439 |
 | V4 | 345/375 | 92.00% | 94.67% | 96.00% | 98.67% | 0.9439 |
+| V5 | 354/375 | 94.40% | 96.53% | 97.07% | 98.93% | 0.9604 |
 
 ## RE2
 
@@ -45,6 +47,7 @@ Across 735 incidents, Acc@1 rose from 592 to 637 correct (86.67%). The method fi
 | V2 | 240/270 | 88.89% | 95.93% | 98.52% | 99.63% | 0.9355 |
 | V3 | 246/270 | 91.11% | 96.30% | 98.52% | 100.00% | 0.9480 |
 | V4 | 239/270 | 88.52% | 93.70% | 97.04% | 100.00% | 0.9294 |
+| V5 | 255/270 | 94.44% | 97.78% | 98.89% | 100.00% | 0.9674 |
 
 ## RE3
 
@@ -55,10 +58,13 @@ Across 735 incidents, Acc@1 rose from 592 to 637 correct (86.67%). The method fi
 | V2 | 44/90 | 48.89% | 66.67% | 73.33% | 85.56% | 0.6283 |
 | V3 | 47/90 | 52.22% | 64.44% | 73.33% | 88.89% | 0.6491 |
 | V4 | 57/90 | 63.33% | 67.78% | 76.67% | 94.44% | 0.7269 |
+| V5 | 90/90 | 100.00% | 100.00% | 100.00% | 100.00% | 1.0000 |
 
 <!-- rankings:end -->
 
 ## How to interpret the scores
+
+- [V5](AGENT_RESULTS.md#v5-fresh-evaluation) uses onset measurements and gives Gemini a statistical ranking to review. Its metric-only prior got 703/735 correct. After Gemini's decisions on the fixed 163 incidents the full system scored 699/735. A brief resource spike near injection may reveal a rollout in this benchmark. Accuracy on other deployments remains unknown.
 
 - V4 compares fresh Gemini decisions against V3 on the same routed incidents. Its 572 local rankings matched V3. On the Gemini route it corrected 23 V3 mistakes and lost 20 V3 hits. The benchmark is used for development, so a gain still needs validation on independent incidents.
 

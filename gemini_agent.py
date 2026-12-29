@@ -1,5 +1,6 @@
 """Investigate RCAEval cases with read-only tools. The adaptive policy is the default."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from collections import Counter
 import hashlib
 import json
@@ -15,7 +16,7 @@ from gemini_transport import keys
 from investigator import (TOOLS, choose, diagnose, evidence_vote, execute_plan,
                           followup, investigation_context, markdown, needs_model, observe, options,
                           parse_vote, rerank, support, validate, view)
-from telemetry import extract, rank_relative, timeline
+from telemetry import extract, incident_profile, profile_evidence, profile_order, rank_relative, timeline
 from verify_evidence import audit, check_records
 from prepare_cases import OUT, ROOT, case_id, cases, read, save, signals
 from sre_flow import DATA
@@ -171,6 +172,23 @@ Percentiles are latency measurements, metric weights are capped and missing meas
 inconclusive. Prioritize corroboration across telemetry sources. Rank services by likelihood of
 origin. Cite a query for the leading candidate. Use low confidence if the evidence is sparse or
 competing diagnoses remain plausible. Return only JSON."""
+PROFILE_PROMPT = """Identify the service where the incident originated. Rank up to five distinct
+service names from the supplied cards, best first. Diagnose from the measurements.
+The statistical order is a prior. Test it against the alternatives.
+1. Look for a localized process transition near onset. memory_pulse is [previous two-minute
+median, first two-minute p95, incident median]. A large temporary rise with simultaneous
+CPU spike suggests a rollout or restart, even when resource levels then return to normal.
+cpu_coverage is the fraction observed [before,after]. Isolated loss of CPU measurements
+plus failing callers can indicate a crash. Distinguish this from a monitoring gap.
+These signals can identify the origin even if a caller reports most of the errors.
+2. For persistent resource pressure favor local saturation. Otherwise compare proportional
+latency increases. High p90 growth is useful even if p50 is stable. Multiple callers
+slowing together suggest a shared dependency. A downstream network delay can leave
+server-side spans fast. A socket increase or a generic client timeout may be secondary.
+3. Ratios are after/before medians except early_p95_ratio which compares the first 120s
+p95 with the preceding 120s median. Only increasing full-window metrics are listed.
+Log hits and trace failures are [before,after], links are caller to callee.
+Missing measurements are inconclusive. Return JSON with ranking and confidence."""
 TRANSIENT = {"408", "500", "502", "503", "504", "connection_error", "deadline", "invalid_json"}
 MAX_ATTEMPTS = 5
 
@@ -181,16 +199,24 @@ class Pending(Exception):
 
 def payload(stage, context):
     text = json.dumps(context, separators=(",", ":"), allow_nan=False)
-    if len(text) > (48000 if stage in V4_INSTRUCTIONS else 18000):
+    if len(text) > (48000 if stage in V4_INSTRUCTIONS or "cards" in context else 18000):
         raise Pending("oversized context")
     plan = stage == "plan"
-    if plan:
+    if "cards" in context:
+        names = list(context["cards"])
+        spec = {"type": "OBJECT", "required": ["ranking", "confidence"], "properties": {
+            "ranking": {"type": "ARRAY", "minItems": min(3, len(names)), "maxItems": min(5, len(names)),
+                        "items": {"type": "STRING", "enum": names}},
+            "confidence": {"type": "STRING", "enum": ["low", "medium", "high"]}}}
+    elif plan:
         spec = {"type": "OBJECT", "required": ["queries"], "properties": {
             "queries": {"type": "ARRAY", "minItems": 1, "maxItems": 3,
                         "items": {"type": "STRING", "enum": list(context["menu"])}}}}
     else:
         spec = schema(stage, context)
     prompt = PLAN if plan else DECIDE
+    if "cards" in context:
+        prompt = PROFILE_PROMPT
     if stage in V4_INSTRUCTIONS:
         prompt = V4_EVIDENCE + " " + V4_INSTRUCTIONS[stage]
         spec["properties"]["ranking"]["minItems"] = min(2, len(context["observations"]))
@@ -276,7 +302,8 @@ class Budget:
                         seconds=time.monotonic()-start, resume_after=self.next_start, **reply)
             if status == "200":
                 return answer
-            if status not in TRANSIENT or attempt == 2:
+            minute_limit = status == "429" and "PerMinute" in reply.get("quota", "")
+            if (status not in TRANSIENT and not minute_limit) or attempt == 2:
                 raise Pending(status)
 
 
@@ -448,6 +475,76 @@ def investigate_v4(folder, case, data, key, budget):
     return result
 
 
+def profile_context(case, profile, order, reason, data):
+    """Add new candidates before pruning. Give each service a single auditable card."""
+    records = {}
+    for r in sorted(case["evidence"], key=lambda r: ("values" not in r, -r["weight"])):
+        records.setdefault(r["service"], r)
+    names = list(dict.fromkeys(order[:5] + case["multi"][:5] + [
+        r["service"] for r in view(dict(case, expanded=False)).values()]))
+    cards = {}
+    for name in names:
+        log = data["logs"].get(name, {})
+        card = dict(profile.get(name, {}))
+        if log:
+            card["logs"] = {k: log[k] for k in ("hits", "rows", "categories", "mentions")}
+        for r in case["evidence"]:
+            if r["source"] == "traces" and r["service"] == name:
+                if r["indicator"] == "nonzero_status":
+                    card["trace_failures"] = [r["before_hits"], r["after_hits"]]
+                elif r["before"] > 0:
+                    card["span_p95_ratio"] = round(r["after"]/r["before"], 3)
+        links = [{k: e[k] for k in ("caller", "spans", "errors", "p95") if k in e}
+                 for e in data["edges"] if e["callee"] == name]
+        if links:
+            card["incoming"] = links[:4]
+        cards[name] = card
+    return dict(statistical_order=order[:5], method=reason, cards=cards), records
+
+
+def investigate_profile(case, context, records, key, budget, output):
+    path = output/"rounds"/(key+".json")
+    state = read(path) if path.exists() else {}
+    cards = context["cards"]
+
+    def validate_answer(answer):
+        names = answer.get("ranking") if isinstance(answer, dict) else None
+        if (not isinstance(names, list) or not min(3, len(cards)) <= len(names) <= 5
+                or any(not isinstance(s, str) or s not in cards for s in names)
+                or len(set(names)) != len(names) or answer.get("confidence") not in ("high", "medium", "low")):
+            raise ValueError("Invalid candidate ranking")
+
+    def ask(stage, ctx):
+        digest = hashlib.sha256(json.dumps([MODEL, payload(stage, ctx)], sort_keys=True).encode()).hexdigest()
+        if state.get(stage+"_input") != digest or stage not in state:
+            if budget is None:
+                raise ValueError(f"Missing or stale {stage} checkpoint for {key}")
+            state[stage] = budget.ask(stage, ctx, validate_answer)
+            state[stage+"_input"] = digest
+            save(path, state)
+        answer = state[stage]
+        validate_answer(answer)
+        return answer
+
+    first = "diagnosis"
+    initial = ask(first, context)
+    votes = {first: initial}
+    queries = [dict(id=f"Q{i}", service=s, tool="comparison", result=card)
+               for i, (s, card) in enumerate(cards.items(), 1)]
+    refs = {q["service"]: q["id"] for q in queries}
+    reviews = [dict(role=stage, ranking=[records[s]["id"] for s in answer["ranking"]],
+                    confidence=answer["confidence"], query=refs[answer["ranking"][0]])
+               for stage, answer in votes.items()]
+    final = list(votes.values())[-1]["ranking"]
+    decision = dict(ranking=final, citations=reviews[-1]["ranking"], query=refs[final[0]],
+                    confidence=reviews[-1]["confidence"])
+    result = diagnose(case, decision, queries)
+    result.update(mode="gemini", model=MODEL, proposal=final, reviews=reviews,
+                  initial=initial["ranking"], rounds=len(votes),
+                  confidence_bin=confidence_bin("gemini", 0))
+    return result
+
+
 def confidence_bin(route, gap, agrees=True):
     return f"{route}-{int(agrees)}-{int(gap >= 1)}-{int(gap >= 3)}"
 
@@ -542,7 +639,8 @@ def run_original(args, catalog):
 
 def run_adaptive(args, catalog, rows):
     v4 = getattr(args, "v4", False)
-    output = OUT/"v4" if v4 else OUT/"v3" if args.v3 else OUT
+    version = getattr(args, "profile", None)
+    output = OUT/version if version else OUT/"v4" if v4 else OUT/"v3" if args.v3 else OUT
     path = OUT/"calibration.json"
     if args.gemini:
         budget = Budget(keys()[args.slot-1], args.slot, args.calls, args.delay, output,
@@ -562,14 +660,28 @@ def run_adaptive(args, catalog, rows):
             pending += 1
             continue
         try:
+            if version:
+                profile = incident_profile(folder, case)
+                order, reason = profile_order(case, profile)
+                case = profile_evidence(case, profile)
             if routed:
                 live += 1
                 budget.begin(key, args.seconds)
                 data = signals(folder, case, key, fresh=args.v3, detailed=v4)
-                result = (investigate_v4(folder, case, data, key, budget) if v4
-                          else investigate(folder, case, data, key, budget, args.v3))
+                if version:
+                    context, records = profile_context(case, profile, order, reason, data)
+                    result = investigate_profile(case, context, records, key, budget, output)
+                elif v4:
+                    result = investigate_v4(folder, case, data, key, budget)
+                else:
+                    result = investigate(folder, case, data, key, budget, args.v3)
+            elif version:
+                result = diagnose(dict(case, baseline=order), method="baseline")
+                result.update(mode="local", confidence_bin=confidence_bin("local", 0))
             else:
                 result = local_result(case, args.v3)
+            if version:
+                result.update(statistical_order=order[:5], statistical_method=reason)
             result["run_seconds"] = time.monotonic()-start
             publish(key, case, result, calibration, output, row.case if args.v3 else None)
             if args.v3:
@@ -577,7 +689,7 @@ def run_adaptive(args, catalog, rows):
                 truth = row.root_cause_service
                 rank = order.index(truth)+1 if truth in order else 0
                 rows.append(dict(key=key, suite=row.suite, dataset=row.dataset, fault=row.fault,
-                                 system="V4" if v4 else "V3", route=result["mode"], top=order[0], rank=rank,
+                                 system=output.name.upper(), route=result["mode"], top=order[0], rank=rank,
                                  hit=int(rank == 1), rr=1/rank if rank else 0))
             completed += 1
             if routed:
@@ -602,6 +714,8 @@ def run_adaptive(args, catalog, rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     policy = parser.add_mutually_exclusive_group()
+    policy.add_argument("--v5", dest="profile", action="store_const", const="v5",
+                        help="Compare process transitions, coverage and proportional latency with Gemini")
     policy.add_argument("--v4", action="store_true", help="Use symmetric evidence and independent Gemini verification")
     policy.add_argument("--v3", action="store_true", help="Use fresh telemetry, evidence voting and adaptive review")
     policy.add_argument("--original", action="store_true", help="Reproduce the two-call benchmark with fallbacks")
@@ -611,7 +725,10 @@ def main():
     parser.add_argument("--limit", type=int, help="Maximum new live incidents (adaptive default 1)")
     parser.add_argument("--shuffle", action="store_true",
                         help="Process in deterministic opaque-ID order for budget-limited runs")
-    parser.add_argument("--slot", type=int, default=1)
+    slots = parser.add_mutually_exclusive_group()
+    slots.add_argument("--slot", type=int, default=1)
+    slots.add_argument("--slots", nargs="+", type=int,
+                       help="Split fresh profile investigations and the total call budget across key slots")
     parser.add_argument("--delay", type=float, help="Minimum interval between API request starts")
     parser.add_argument("--case", help="Restrict to this case ID from RCAEval")
     parser.add_argument("--suite", choices=["RE1", "RE2", "RE3"], help="Restrict to one benchmark suite")
@@ -619,9 +736,9 @@ def main():
     parser.add_argument("--close-budget", action="store_true",
                         help="Record pending routed cases as budget fallbacks without sending requests")
     args = parser.parse_args()
-    args.v3 = args.v3 or args.v4
+    args.v3 = args.v3 or args.v4 or bool(args.profile)
     if args.v3 and not args.gemini:
-        parser.error("V3 requires --gemini for fresh investigations")
+        parser.error("Fresh investigations require --gemini")
     if args.original:
         if args.calls is not None or args.seconds is not None:
             parser.error("--calls and --seconds require the adaptive policy")
@@ -641,6 +758,10 @@ def main():
         parser.error("--close-budget is offline and incompatible with --gemini and --retry")
     if args.gemini and not 1 <= args.slot <= len(keys()):
         parser.error("set GEMINI_API_KEY and choose a valid --slot")
+    if args.slots and (not args.profile or len(set(args.slots)) != len(args.slots)
+                       or min(args.slots) < 1 or max(args.slots) > len(keys())
+                       or min(args.calls, args.limit) < len(args.slots)):
+        parser.error("Use distinct available slots and at least one profile investigation and call per slot")
     catalog = cases()
     if args.suite:
         catalog = catalog[catalog.suite == args.suite]
@@ -655,7 +776,22 @@ def main():
     else:
         rows = []
         try:
-            run_adaptive(args, catalog, rows)
+            if args.slots:
+                count = len(args.slots)
+                completed = {p.stem for p in (OUT/args.profile/"agent").glob("*.json")}
+                catalog = catalog[~catalog.case.map(case_id).isin(completed)]
+                with ThreadPoolExecutor(count) as pool:
+                    tasks = []
+                    for i, slot in enumerate(args.slots):
+                        worker = argparse.Namespace(**vars(args))
+                        worker.slot = slot
+                        worker.calls = len(range(i, args.calls, count))
+                        worker.limit = len(range(i, args.limit, count))
+                        tasks.append(pool.submit(run_adaptive, worker, catalog.iloc[i::count], rows))
+                    for task in tasks:
+                        task.result()
+            else:
+                run_adaptive(args, catalog, rows)
         finally:
             record_live(rows)
 

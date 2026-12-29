@@ -1,6 +1,10 @@
 # AI SRE | Microservice incident investigation
 
-When checkout slows down, several services can show higher latency at once. Which one should an engineer inspect first? This project ranks likely causes, lets a Gemini agent choose read-only telemetry queries on ambiguous incidents, and writes a report with measurements and a suggested diagnostic check.
+When checkout slows down, several services can show higher latency at once. Which one should an engineer inspect first? This project ranks services from telemetry, asks Gemini to review ambiguous incidents and writes a report with measurements and a suggested diagnostic check.
+
+## V5 investigation
+
+[V5](flow.md#v5-investigation) checks for temporary memory spikes and missing CPU readings around the incident start, then compares latency growth across services. Gemini receives the statistical ranking and a side-by-side comparison of metrics, logs and traces. A single fresh decision per routed case produced **699/735 correct (95.10%)** overall and **151/163 (92.64%)** on the Gemini route. The statistical prior alone got 703 right. [V5 results](AGENT_RESULTS.md#v5-fresh-evaluation) include the corrections and regressions.
 
 ## V4 investigation
 
@@ -14,7 +18,7 @@ V4 gives Gemini comparable telemetry for each candidate, verifies the first diag
 
 Start with [the V2 flow and commands](flow.md#adaptive-investigation-v2). Run `python compare_systems.py` after preparing and verifying the data to build offline scores and confidence estimates. Run `python gemini_agent.py` to write local reports. Only `--gemini` enables live requests. An unfinished Gemini review stays pending and resumes from the last saved round.
 
-The [agent results](AGENT_RESULTS.md#all) compare Baseline, V1, V2 and V3 on the same incidents.
+The [agent results](AGENT_RESULTS.md#all) compare complete systems on the same incidents.
 
 ## System comparison
 
@@ -35,6 +39,7 @@ Each system receives a score only after it covers every case in that table. **Co
 | V2 | 602/735 | 81.90% | 90.34% | 94.15% | 97.96% | 0.8826 |
 | V3 | 638/735 | 86.80% | 91.56% | 94.15% | 97.96% | 0.9093 |
 | V4 | 641/735 | 87.21% | 91.02% | 94.01% | 98.64% | 0.9120 |
+| V5 | 699/735 | 95.10% | 97.41% | 98.10% | 99.46% | 0.9678 |
 
 ## RE1
 
@@ -45,6 +50,7 @@ Each system receives a score only after it covers every case in that table. **Co
 | V2 | 318/375 | 84.80% | 92.00% | 96.00% | 99.73% | 0.9056 |
 | V3 | 345/375 | 92.00% | 94.67% | 96.00% | 98.67% | 0.9439 |
 | V4 | 345/375 | 92.00% | 94.67% | 96.00% | 98.67% | 0.9439 |
+| V5 | 354/375 | 94.40% | 96.53% | 97.07% | 98.93% | 0.9604 |
 
 ## RE2
 
@@ -55,6 +61,7 @@ Each system receives a score only after it covers every case in that table. **Co
 | V2 | 240/270 | 88.89% | 95.93% | 98.52% | 99.63% | 0.9355 |
 | V3 | 246/270 | 91.11% | 96.30% | 98.52% | 100.00% | 0.9480 |
 | V4 | 239/270 | 88.52% | 93.70% | 97.04% | 100.00% | 0.9294 |
+| V5 | 255/270 | 94.44% | 97.78% | 98.89% | 100.00% | 0.9674 |
 
 ## RE3
 
@@ -65,6 +72,7 @@ Each system receives a score only after it covers every case in that table. **Co
 | V2 | 44/90 | 48.89% | 66.67% | 73.33% | 85.56% | 0.6283 |
 | V3 | 47/90 | 52.22% | 64.44% | 73.33% | 88.89% | 0.6491 |
 | V4 | 57/90 | 63.33% | 67.78% | 76.67% | 94.44% | 0.7269 |
+| V5 | 90/90 | 100.00% | 100.00% | 100.00% | 100.00% | 1.0000 |
 
 <!-- rankings:end -->
 

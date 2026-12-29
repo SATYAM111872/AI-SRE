@@ -116,6 +116,75 @@ def rank_relative(records):
     return sorted(original, key=lambda s: sum(signals[s].values()), reverse=True)
 
 
+def incident_profile(folder, case):
+    """Compare the onset with both steady states. Keep missing samples distinct from zero."""
+    start = case["start"]
+    frame = pd.read_parquet(folder/"metrics.parquet")
+    t = frame.pop("time") - start
+    kinds = {"cpu", "mem"}
+    cols = [c for c in frame if service_metric(c)[1] in kinds]
+    frame = frame[cols].replace([np.inf, -np.inf], np.nan)
+    early, normal = frame[(t >= 0) & (t < 120)], frame[(t >= -120) & (t < 0)]
+    before, after = frame[t < 0], frame[t >= 0]
+    profile = defaultdict(dict)
+    if min(len(before), len(after), len(early), len(normal)) >= 5:
+        for col, base, peak, steady, pre, post, left, right in zip(
+                cols, normal.median(), early.quantile(.95), after.median(),
+                before.count()/len(before), after.count()/len(after),
+                normal.count()/len(normal), early.count()/len(early)):
+            name, kind = service_metric(col)
+            if kind == "cpu" and pre >= .9 and post <= .2:
+                profile[name]["cpu_coverage"] = [round(pre, 4), round(post, 4)]
+            if min(left, right) < .8 or not base > 0:
+                continue
+            profile[name][kind+"_early_p95_ratio"] = round(peak/base, 4)
+            if kind == "mem" and steady > 0 and peak >= 1.5*base and peak >= 1.25*steady:
+                profile[name]["memory_pulse"] = [round(x, 5) for x in (base, peak, steady)]
+    for r in case["evidence"]:
+        if r["source"] != "metrics":
+            continue
+        kind, name = r["indicator"], r["service"]
+        if r["before"] > 0:
+            profile[name][kind+"_ratio"] = round(r["after"]/r["before"], 4)
+    return dict(profile)
+
+
+def profile_order(case, profile):
+    """Separate short disruptions from persistent saturation and propagated slowdowns."""
+    metrics = [r for r in case["evidence"] if r["source"] == "metrics"]
+    original = rank_relative(metrics)
+    events, latency = {}, {}
+    for name, p in profile.items():
+        if "memory_pulse" in p:
+            events[name] = p["mem_early_p95_ratio"] * math.sqrt(min(10, max(1, p.get("cpu_early_p95_ratio", 1))))
+        elif "cpu_coverage" in p:
+            events[name] = 2
+        if name in original:
+            latency[name] = p.get("latency-90_ratio", 1) * math.sqrt(p.get("latency-50_ratio", 1))
+    # A sustained CPU or I/O spike is stronger than a transient allocation elsewhere.
+    saturated = any(r["indicator"] in {"cpu", "diskio"} and r["weight"] >= 10
+                    and r["service"] == original[0] for r in metrics)
+    if events and not saturated:
+        leaders = sorted(events, key=events.get, reverse=True)
+        return leaders + [s for s in original if s not in events], "onset"
+    strong = any(r["indicator"] in RESOURCE and r["weight"] >= 6 for r in metrics)
+    if not saturated and max(latency.values(), default=0) >= (16 if strong else 2):
+        order = sorted(original, key=lambda s: latency.get(s, 0), reverse=True)
+        return order, "latency"
+    return original, "relative"
+
+
+def profile_evidence(case, profile):
+    """Make discontinuities citable even when the full-window median never increased."""
+    extra = []
+    for name, p in profile.items():
+        for kind in ("memory_pulse", "cpu_coverage"):
+            if kind in p:
+                extra.append(dict(id=f"P{len(extra)+1}", service=name, source="metrics",
+                                  indicator=kind, values=p[kind], weight=10))
+    return dict(case, evidence=case["evidence"] + extra, expanded=True)
+
+
 def timeline(folder, case):
     """First sustained excursion and fraction of elevated samples in the first 180s."""
     start = case["start"]

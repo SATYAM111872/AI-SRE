@@ -29,6 +29,18 @@ def check_records(folder, start, records):
         for r in subset:
             s, kind = r["service"], r["indicator"]
             if source == "metrics":
+                if kind in ("cpu_coverage", "memory_pulse"):
+                    t = frame.time - start
+                    if kind == "cpu_coverage":
+                        column = frame[s+"_cpu"].replace([math.inf, -math.inf], math.nan)
+                        values = [round(column[mask].notna().mean(), 4) for mask in (t < 0, t >= 0)]
+                    else:
+                        column = frame[s+"_mem"].replace([math.inf, -math.inf], math.nan)
+                        values = [round(float(v), 5) for v in (
+                            column[(t >= -120) & (t < 0)].median(),
+                            column[(t >= 0) & (t < 120)].quantile(.95), column[t >= 0].median())]
+                    checks[r["id"]] = values == r["values"]
+                    continue
                 col = s + "_" + kind
                 values = [frame.loc[mask, col].median() for mask in [frame.time < start, frame.time >= start]]
                 valid = all(math.isclose(float(v), r[label], abs_tol=0.0000051)

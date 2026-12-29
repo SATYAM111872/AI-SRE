@@ -17,6 +17,7 @@ Each system receives a score only after it covers every case in that table. **Co
 | V2 | 602/735 | 81.90% | 90.34% | 94.15% | 97.96% | 0.8826 |
 | V3 | 638/735 | 86.80% | 91.56% | 94.15% | 97.96% | 0.9093 |
 | V4 | 641/735 | 87.21% | 91.02% | 94.01% | 98.64% | 0.9120 |
+| V5 | 699/735 | 95.10% | 97.41% | 98.10% | 99.46% | 0.9678 |
 
 ## RE1
 
@@ -27,6 +28,7 @@ Each system receives a score only after it covers every case in that table. **Co
 | V2 | 318/375 | 84.80% | 92.00% | 96.00% | 99.73% | 0.9056 |
 | V3 | 345/375 | 92.00% | 94.67% | 96.00% | 98.67% | 0.9439 |
 | V4 | 345/375 | 92.00% | 94.67% | 96.00% | 98.67% | 0.9439 |
+| V5 | 354/375 | 94.40% | 96.53% | 97.07% | 98.93% | 0.9604 |
 
 ## RE2
 
@@ -37,6 +39,7 @@ Each system receives a score only after it covers every case in that table. **Co
 | V2 | 240/270 | 88.89% | 95.93% | 98.52% | 99.63% | 0.9355 |
 | V3 | 246/270 | 91.11% | 96.30% | 98.52% | 100.00% | 0.9480 |
 | V4 | 239/270 | 88.52% | 93.70% | 97.04% | 100.00% | 0.9294 |
+| V5 | 255/270 | 94.44% | 97.78% | 98.89% | 100.00% | 0.9674 |
 
 ## RE3
 
@@ -47,8 +50,21 @@ Each system receives a score only after it covers every case in that table. **Co
 | V2 | 44/90 | 48.89% | 66.67% | 73.33% | 85.56% | 0.6283 |
 | V3 | 47/90 | 52.22% | 64.44% | 73.33% | 88.89% | 0.6491 |
 | V4 | 57/90 | 63.33% | 67.78% | 76.67% | 94.44% | 0.7269 |
+| V5 | 90/90 | 100.00% | 100.00% | 100.00% | 100.00% | 1.0000 |
 
 <!-- rankings:end -->
+
+## V5 fresh evaluation
+
+[V5](flow.md#v5-investigation) corrected 61 V4 mistakes and introduced three. The same 572 local cases improved from 529 to 548 correct with no regressions. On the same 163 Gemini cases, V5 fixed 42 mistakes and introduced three, moving from 112 to 151 correct (92.64%). Each routed decision came from one fresh Gemini response.
+
+The largest gain came from short changes near onset. All 90 RE3 incidents were correct, up from 57. In 78 of those cases the primary measurement was a temporary memory spike. In the other 12 it was missing CPU readings. For example, V4 chose checkoutservice in incident `4ab015b27175`. V5 identified emailservice after its CPU sample coverage dropped from 100% to 5.27%. That is a reason to check the process and its exporter. It cannot prove why the process failed.
+
+Delay improved from 98 to 111 correct, packet loss from 84 to 94 and disk faults from 117 to 119, each out of 120. CPU, memory and socket results stayed perfect. Of the remaining 36 misses, 26 were packet loss, nine delay and one disk.
+
+**Contribution of Gemini.** V5's statistical prior alone scored 703/735 (95.65%), including 155/163 on the Gemini route. Gemini corrected one statistical miss and overturned five correct first choices. The improved model-route score over V4 measures the combined effect of the new evidence, prior and prompt. It does not establish that calling Gemini improved ranking accuracy.
+
+V5 used 181 API attempts, with 163 successful responses, 17 HTTP 503 responses and one rate-limit response. All cases finished without fallback. Reported tokens fell from 1,077,919 in V4 to 228,182 in V5. Median wall time per Gemini incident was 4.91 seconds and p95 was 17.25 seconds, including waits within the successful invocation. Billing was not measured.
 
 ## V4 fresh evaluation
 

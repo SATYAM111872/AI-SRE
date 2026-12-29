@@ -11,13 +11,35 @@ import pandas as pd
 import gemini_agent
 from investigator import evidence_vote, choose, execute_plan, needs_model, parse_vote, rerank, validate
 import sre_flow
-from telemetry import dependencies, errors, extract, graph, propagation, rank_relative, timeline
+from telemetry import (dependencies, errors, extract, graph, incident_profile, profile_evidence,
+                       profile_order, propagation, rank_relative, timeline)
 from verify_evidence import check_records
 from compare_systems import calibrate, measure, paired
 from evaluate_all_baseline import ranking_sections, update_results
 
 
 class IncidentTest(unittest.TestCase):
+    def test_transient_survives_flat_medians_and_replays_from_source(self):
+        pd.DataFrame(dict(time=range(420), api_mem=[10]*120+[25]*30+[10]*270,
+                          caller_cpu=[1]*120+[1.2]*300)).to_parquet(self.folder/"metrics.parquet")
+        case = extract(self.folder, 120)
+        profile = incident_profile(self.folder, case)
+        self.assertEqual(profile_order(case, profile), (["api", "caller"], "onset"))
+        record = profile_evidence(case, profile)["evidence"][-1]
+        self.assertTrue(check_records(self.folder, 120, [record])[record["id"]])
+        record["values"][1] += 5
+        self.assertFalse(check_records(self.folder, 120, [record])[record["id"]])
+
+    def test_missing_cpu_is_different_from_idle(self):
+        pd.DataFrame(dict(time=range(20), down_cpu=[1]*10+[None]*10,
+                          idle_cpu=[1]*10+[0]*10)).to_parquet(self.folder/"metrics.parquet")
+        case = extract(self.folder, 10)
+        profile = incident_profile(self.folder, case)
+        self.assertNotIn("cpu_coverage", profile["idle"])
+        self.assertEqual(profile_order(case, profile)[0], ["down"])
+        r = profile_evidence(case, profile)["evidence"][-1]
+        self.assertTrue(check_records(self.folder, 10, [r])[r["id"]])
+
     def test_relative_latency_breaks_capped_ties(self):
         records = [dict(source="metrics", service=s, indicator="latency-90",
                         before=1, after=value, weight=10)

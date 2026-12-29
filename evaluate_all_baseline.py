@@ -84,9 +84,10 @@ def ranking_sections(original, adaptive):
     v2 = adaptive[adaptive.system.isin(["V2 local", "V2 gemini"])]
     v3 = adaptive[adaptive.system == "V3"]
     systems = [("Baseline", baseline), ("V1", v1), ("V2", v2), ("V3", v3)]
-    v4 = adaptive[adaptive.system == "V4"]
-    if len(v4):
-        systems.append(("V4", v4))
+    for version in ("V4", "V5"):
+        finished = adaptive[adaptive.system == version]
+        if len(finished):
+            systems.append((version, finished))
     lines = []
     for suite in SUITES:
         lines += [f"## {suite}", "",

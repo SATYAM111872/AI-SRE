@@ -21,6 +21,7 @@ Each version includes all decisions it makes for the same incidents. A pending r
 | V2 | 602/735 | 81.90% | 90.34% | 94.15% | 97.96% | 0.8826 |
 | V3 | 638/735 | 86.80% | 91.56% | 94.15% | 97.96% | 0.9093 |
 | V4 | 641/735 | 87.21% | 91.02% | 94.01% | 98.64% | 0.9120 |
+| V5 | 699/735 | 95.10% | 97.41% | 98.10% | 99.46% | 0.9678 |
 
 ## RE1
 
@@ -31,6 +32,7 @@ Each version includes all decisions it makes for the same incidents. A pending r
 | V2 | 318/375 | 84.80% | 92.00% | 96.00% | 99.73% | 0.9056 |
 | V3 | 345/375 | 92.00% | 94.67% | 96.00% | 98.67% | 0.9439 |
 | V4 | 345/375 | 92.00% | 94.67% | 96.00% | 98.67% | 0.9439 |
+| V5 | 354/375 | 94.40% | 96.53% | 97.07% | 98.93% | 0.9604 |
 
 ## RE2
 
@@ -41,6 +43,7 @@ Each version includes all decisions it makes for the same incidents. A pending r
 | V2 | 240/270 | 88.89% | 95.93% | 98.52% | 99.63% | 0.9355 |
 | V3 | 246/270 | 91.11% | 96.30% | 98.52% | 100.00% | 0.9480 |
 | V4 | 239/270 | 88.52% | 93.70% | 97.04% | 100.00% | 0.9294 |
+| V5 | 255/270 | 94.44% | 97.78% | 98.89% | 100.00% | 0.9674 |
 
 ## RE3
 
@@ -51,8 +54,46 @@ Each version includes all decisions it makes for the same incidents. A pending r
 | V2 | 44/90 | 48.89% | 66.67% | 73.33% | 85.56% | 0.6283 |
 | V3 | 47/90 | 52.22% | 64.44% | 73.33% | 88.89% | 0.6491 |
 | V4 | 57/90 | 63.33% | 67.78% | 76.67% | 94.44% | 0.7269 |
+| V5 | 90/90 | 100.00% | 100.00% | 100.00% | 100.00% | 1.0000 |
 
 <!-- rankings:end -->
+
+## V5 investigation
+
+V5 starts from raw telemetry and retains V4's 572 local cases and 163 Gemini cases. It selects the route before building new evidence. A routed case requires a valid model response. The application checks that the final ordering matches Gemini's answer. No classifier or reranker is trained.
+
+```mermaid
+flowchart TD
+    A[Telemetry and incident time] --> B[Freeze the V4 route]
+    B --> C[Measure short transitions and sustained changes]
+    C --> D[Rank services using metric evidence]
+    D --> E{Gemini route?}
+    E -->|No| F[Local decision]
+    E -->|Yes| G[Compare metrics with logs and trace links]
+    G --> H[Fresh Gemini ranking]
+    H --> K[Keep the model ranking]
+    F --> L[Verify cited measurements and write report]
+    K --> L
+    L --> M[Score against the hidden label]
+```
+
+### V5 measurements
+
+1. Compare the first 120 seconds with the previous 120 seconds. Flag a memory pulse when the new p95 is at least 1.5 times the prior median and 1.25 times the full incident median. Require five samples per window and 80% coverage. A concurrent CPU peak strengthens this signal. Also flag CPU coverage that drops from at least 90% to at most 20%. Missing CPU and zero CPU have different meanings.
+2. Keep a saturated CPU or disk signal on the relative leader. Otherwise prioritize local transitions. The pulse score multiplies memory growth by the square root of CPU growth clipped to 1–10. A CPU coverage drop scores two when there is no pulse. These are ranking rules, not probabilities.
+3. Without a dominant transition, multiply the p90 latency ratio by the square root of the p50 ratio. Each ratio uses whole-window medians and has a floor of one. This gives the tail more weight when the middle of the distribution hardly moves. Use the resulting order at a score of two or more, raising the threshold to 16 when a resource weight reaches six. Otherwise retain V3's relative order.
+4. For Gemini, combine the leading five statistical candidates, the five strongest multi-source candidates and the per-source shortlist. Compare one card per service. Include log counts and categories, trace failures, incoming links and metric ratios. Gemini returns a ranked list of observed services. The program maps each service to its card and a measurement for reporting. These references are assigned by the application.
+
+The incident timestamp is supplied. A memory pulse may reveal a benchmark deployment event. A missing series may reflect instrumentation. Verify against rollout history, process health and telemetry coverage before acting. The benchmark has no independent production validation.
+
+### Run and check
+
+```bash
+python gemini_agent.py --v5 --gemini --shuffle --limit 735 --calls 300
+python compare_systems.py --profile v5
+```
+
+Each version stores reports, model checkpoints and its request ledger under `reports/investigation_v2/<version>/`. Rerun the same command to finish pending incidents. The call budget covers attempts, including retries, in that invocation. The offline comparison checks saved model votes and counts both corrections and regressions. For independent configured slots, `--slots 1 2 3` partitions unfinished cases and the total budgets across workers. Each worker uses one fixed slot. A per-minute limit triggers a bounded retry after cooldown. A daily limit pauses that worker's requests.
 
 ## V4 investigation
 
