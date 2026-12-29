@@ -236,6 +236,19 @@ class AdaptiveTest(unittest.TestCase):
             self.assertEqual(edge["known"], [0, 0])
             self.assertEqual(edge["change"], 2)
 
+    def test_detailed_graph_keeps_links_that_disappear(self):
+        path = self.path/"before.parquet"
+        pd.DataFrame([
+            ("t", "parent", None, "caller", 99000, 20, 200, "private-parent"),
+            ("t", "child", "parent", "callee", 99000, 10, 200, "private-child"),
+        ], columns=["traceID", "spanID", "parentSpanID", "serviceName", "startTimeMillis",
+                    "duration", "statusCode", "operationName"]).to_parquet(path)
+        self.assertEqual(graph(path, 100), [])
+        edge, = graph(path, 100, detailed=True)
+        self.assertEqual(edge["spans"], [1, 0])
+        self.assertEqual(edge["operations"][0]["known"], [1, 0])
+        self.assertNotIn("private", json.dumps(edge))
+
     def test_log_novelty_privacy_and_window(self):
         path = self.path/"l.parquet"
         pd.DataFrame(dict(timestamp=[1, 190, 201, 202, 203, 204, 400],
@@ -247,6 +260,11 @@ class AdaptiveTest(unittest.TestCase):
         self.assertEqual(log["mentions"], {"cart": 2})
         self.assertEqual(log["rows"], [1, 4])
         self.assertNotIn("Private", json.dumps(log))
+        detailed = errors(path, 200, {"web", "cart"}, detailed=True)["web"]
+        pattern = next(p for p in detailed["patterns"] if p["peers"] == ["cart"])
+        self.assertEqual(pattern["counts"], [0, 2])
+        self.assertEqual(pattern["first_seconds"], 3)
+        self.assertNotIn("Private", json.dumps(detailed))
 
     def test_coverage_and_validation(self):
         menu = {str(i): {"service": s, "tool": t} for i, (s, t) in enumerate(
@@ -273,6 +291,26 @@ class AdaptiveTest(unittest.TestCase):
                            dict(caller="db", callee="store", change=.2)])
         self.assertEqual(propagation(data, "db"), dict(callers=1, dependencies=0, bursts={"overflow": .08}))
         self.assertEqual(propagation(data, "api")["dependencies"], 1)
+
+    def test_v4_verifies_independently_and_replays(self):
+        case = dict(start=10, baseline=["a", "b"], multi=["a", "b"], sources=["metrics", "logs"],
+                    evidence=[dict(service=s, indicator="cpu", weight=1, id=f"E{s}", source="metrics",
+                                   before=1, after=2) for s in "ab"])
+        data = dict(logs={}, edges=[])
+        first = dict(ranking=["Ea", "Eb"], query="Q1", confidence="high")
+        second = dict(ranking=["Eb", "Ea"], query="Q2", confidence="high")
+        self.transport.side_effect = [dict(status="200", answer=a) for a in (first, second, second)]
+        with patch("gemini_agent.timeline", return_value={}):
+            result = gemini_agent.investigate_v4(self.path, case, data, "abc", self.budget)
+            replay = gemini_agent.investigate_v4(self.path, case, data, "abc", None)
+        self.assertEqual(result, replay)
+        self.assertEqual(result["initial"][0], "a")
+        self.assertEqual(result["ranking"][0], "b")
+        self.assertEqual(self.transport.call_count, 3)
+        requests = [json.loads(c.args[1]["contents"][0]["parts"][0]["text"])
+                    for c in self.transport.call_args_list]
+        self.assertNotIn("hypotheses", requests[1])
+        self.assertEqual(len(requests[2]["hypotheses"]), 2)
 
     def test_v3_disagreement_uses_adjudicator_and_replays_without_transport(self):
         case = dict(start=10, baseline=["a", "b"], multi=["a", "b"], sources=["metrics", "logs"],

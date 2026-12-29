@@ -84,6 +84,9 @@ def ranking_sections(original, adaptive):
     v2 = adaptive[adaptive.system.isin(["V2 local", "V2 gemini"])]
     v3 = adaptive[adaptive.system == "V3"]
     systems = [("Baseline", baseline), ("V1", v1), ("V2", v2), ("V3", v3)]
+    v4 = adaptive[adaptive.system == "V4"]
+    if len(v4):
+        systems.append(("V4", v4))
     lines = []
     for suite in SUITES:
         lines += [f"## {suite}", "",
@@ -120,15 +123,16 @@ def record_live(rows):
     frame = live
     if path.exists():
         previous = pd.read_csv(path, dtype={"key": str})
-        replace = previous.system.eq("V3") & previous.key.isin(live.key)
+        keys = pd.MultiIndex.from_frame(previous[["system", "key"]])
+        replace = keys.isin(pd.MultiIndex.from_frame(live[["system", "key"]]))
         frame = pd.concat([previous[~replace], live], ignore_index=True)
-    if frame.loc[frame.system == "V3", "key"].duplicated().any():
-        raise ValueError("Duplicate V3 incident")
+    if frame[frame.system.isin(live.system)].duplicated(["system", "key"]).any():
+        raise ValueError("Duplicate incident in live results")
     temp = path.with_suffix(".tmp")
     frame.to_csv(temp, index=False)
     temp.replace(path)
     refresh_rankings(adaptive=frame)
-    print("New V3 results", live.groupby("route").hit.agg(["size", "sum"]))
+    print("New results", live.groupby(["system", "route"]).hit.agg(["size", "sum"]))
 
 
 def refresh_rankings(path=REPORT, *, original=None, adaptive=None):

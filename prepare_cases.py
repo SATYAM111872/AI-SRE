@@ -36,14 +36,14 @@ def cases():
     return catalog.sort_values("suite", ascending=False, kind="stable")
 
 
-def signals(folder, case, key, *, fresh=False):
+def signals(folder, case, key, *, fresh=False, detailed=False):
     path = OUT / "signals" / (key + ".json")
     if not fresh and path.exists():
         return read(path)
     start = case["start"]
     t = time.perf_counter()
-    logs = errors(folder/"logs.parquet", start, set(case["multi"])) if "logs" in case["sources"] else {}
-    edges = graph(folder/"traces.parquet", start) if "traces" in case["sources"] else []
+    logs = errors(folder/"logs.parquet", start, set(case["multi"]), detailed=detailed) if "logs" in case["sources"] else {}
+    edges = graph(folder/"traces.parquet", start, detailed=detailed) if "traces" in case["sources"] else []
     data = dict(logs=logs, edges=edges, seconds=time.perf_counter()-t)
     if not fresh:
         save(path, data)

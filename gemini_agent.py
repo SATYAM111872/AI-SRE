@@ -155,6 +155,22 @@ Bursts are increases in log category rates. Missing measurements are inconclusiv
 COUNTERFACTUAL = """ Rank at least two services when available. Cite a query for a leading
 hypothesis. If the first service were healthy, could the second explain the observations?
 Set alternative_explains to yes, no or unknown. Treat this as a hypothesis."""
+V4_INSTRUCTIONS = {
+    "hypothesis": "Find the likely origin. Compare support and contradictions for the strongest candidates.",
+    "verification": "Independently reconstruct the failure path. Look for evidence a dependency failed before its callers reacted.",
+    "resolution": "Resolve the competing rankings by checking their cited measurements. Treat prior rankings as hypotheses.",
+}
+V4_EVIDENCE = """Investigate the first cause of this service incident. Each observation ID maps
+to a candidate and each query ID maps to measured evidence on that service. In traces, arrows
+run from caller to callee. Incoming call failures may be caused by a failing dependency of
+the callee. Compare incoming and outgoing links, operation counts and before/after error rates.
+Zero observed spans can mean missing coverage. A log peer is a mention in the same error pattern,
+and does not by itself prove a dependency. Identify earlier sustained symptoms and local errors
+that can explain later symptoms elsewhere. Compare candidates using the same evidence fields.
+Percentiles are latency measurements, metric weights are capped and missing measurements are
+inconclusive. Prioritize corroboration across telemetry sources. Rank services by likelihood of
+origin. Cite a query for the leading candidate. Use low confidence if the evidence is sparse or
+competing diagnoses remain plausible. Return only JSON."""
 TRANSIENT = {"408", "500", "502", "503", "504", "connection_error", "deadline", "invalid_json"}
 MAX_ATTEMPTS = 5
 
@@ -165,7 +181,7 @@ class Pending(Exception):
 
 def payload(stage, context):
     text = json.dumps(context, separators=(",", ":"), allow_nan=False)
-    if len(text) > 18000:
+    if len(text) > (48000 if stage in V4_INSTRUCTIONS else 18000):
         raise Pending("oversized context")
     plan = stage == "plan"
     if plan:
@@ -175,6 +191,9 @@ def payload(stage, context):
     else:
         spec = schema(stage, context)
     prompt = PLAN if plan else DECIDE
+    if stage in V4_INSTRUCTIONS:
+        prompt = V4_EVIDENCE + " " + V4_INSTRUCTIONS[stage]
+        spec["properties"]["ranking"]["minItems"] = min(2, len(context["observations"]))
     if "signals" in context:
         prompt += SIGNALS + " " + REVIEW[stage]
         if not plan:
@@ -204,8 +223,9 @@ def transport(api_key, body, timeout, socket_timeout=90):
 class Budget:
     _ledger_lock = Lock()
 
-    def __init__(self, api_key, slot, calls, delay, output=None):
+    def __init__(self, api_key, slot, calls, delay, output=None, max_attempts=MAX_ATTEMPTS):
         self.api_key, self.slot, self.left, self.delay = api_key, slot, calls, delay
+        self.max_attempts = max_attempts
         self.ledger = (output or OUT) / "requests.jsonl"
         self.ledger.parent.mkdir(parents=True, exist_ok=True)
         self.next_start = 0
@@ -226,7 +246,7 @@ class Budget:
     def ask(self, stage, context, validate):
         body = payload(stage, context)
         for attempt in range(3):
-            if self.left <= 0 or self.attempts >= MAX_ATTEMPTS:
+            if self.left <= 0 or self.attempts >= self.max_attempts:
                 raise Pending("request budget reached")
             wait = max(0, self.next_start-time.time())
             if time.monotonic()+wait+2 >= self.deadline:
@@ -351,6 +371,83 @@ def investigate(folder, case, data, key, budget, v3=False):
     return result
 
 
+def investigate_v4(folder, case, data, key, budget):
+    """Compare equal telemetry summaries, independently verify, then resolve disagreements."""
+    observations, _ = options(case, data, sorted(support(case, data)))
+    names = [r["service"] for r in observations]
+    timing = timeline(folder, case)
+    cards = []
+    for i, name in enumerate(names, 1):
+        metrics = [r for r in case["evidence"] if r["service"] == name and r["source"] == "metrics"][:4]
+        incoming, outgoing = [], []
+        for edge in data["edges"]:
+            if edge["callee"] == name:
+                incoming.append(edge)
+            if edge["caller"] == name:
+                outgoing.append(edge)
+        def prioritized(edges):
+            return sorted(edges, key=lambda edge: (
+                not (edge["spans"][0] >= 5 and edge["spans"][1] == 0),
+                -edge["change"], -sum(edge["spans"]), edge["caller"], edge["callee"]))
+        cards.append(dict(id=f"Q{i}", tool="comparison", service=name,
+                          result=dict(metrics=[{k: r[k] for k in ("indicator", "before", "after", "weight")}
+                                               for r in metrics],
+                                      timing=timing.get(name), logs=data["logs"].get(name),
+                                      incoming=prioritized(incoming)[:4], outgoing=prioritized(outgoing)[:4])))
+    path = OUT/"v4"/"rounds"/(key+".json")
+    state = read(path) if path.exists() else {}
+    votes = []
+
+    def ask(stage, queries, **extra):
+        ctx = dict(observations=[{k: r[k] for k in ("id", "service")} for r in observations],
+                   results=queries, **extra)
+        digest = hashlib.sha256(json.dumps([MODEL, payload(stage, ctx)], sort_keys=True).encode()).hexdigest()
+        def validate_vote(answer):
+            ranking = parse_vote(answer, observations, queries)
+            if len(ranking) < min(2, len(names)):
+                raise ValueError("expected competing candidates")
+            return ranking
+        if state.get(stage+"_input") != digest or stage not in state:
+            if budget is None:
+                raise ValueError(f"Missing or stale {stage} checkpoint for {key}")
+            state[stage] = budget.ask(stage, ctx, validate_vote)
+            state[stage+"_input"] = digest
+            save(path, state)
+        vote = state[stage]
+        ranking = validate_vote(vote)
+        # Each service has exactly one evidence card. Keep the model's reference
+        # separately if it points to a competing service.
+        citation = next(q["id"] for q in queries if q["service"] == ranking[0])
+        review = dict(role=stage, **vote)
+        if citation != vote["query"]:
+            review.update(model_query=vote["query"], query=citation)
+        votes.append(review)
+        return ranking
+
+    overview = [dict(card, result=dict(card["result"],
+                     incoming=[{k: v for k, v in e.items() if k != "operations"}
+                               for e in card["result"]["incoming"][:2]],
+                     outgoing=[{k: v for k, v in e.items() if k != "operations"}
+                               for e in card["result"]["outgoing"][:2]])) for card in cards]
+    initial = ask("hypothesis", overview)
+    # Verify independently on the same unbiased overview. Expand evidence symmetrically
+    # for both leaders and the strongest statistical alternative before adjudicating.
+    ranking = ask("verification", overview)
+    queries = overview
+    if initial[0] != ranking[0] or any(v["confidence"] != "high" for v in votes):
+        targets = {*initial[:2], *ranking[:2], *rank_relative(case["evidence"])[:1]}
+        queries = [card if card["service"] in targets else brief for card, brief in zip(cards, overview)]
+        ranking = ask("resolution", queries, hypotheses=votes.copy())
+    refs = {r["service"]: r["id"] for r in observations}
+    vote = votes[-1]
+    decision = dict(ranking=ranking, citations=[refs[s] for s in ranking],
+                    query=vote["query"], confidence=vote["confidence"])
+    result = diagnose(case, decision, queries)
+    result.update(mode="gemini", model=MODEL, proposal=ranking, reviews=votes, initial=initial,
+                  rounds=len(votes), margin=0, confidence_bin=confidence_bin("gemini", 0))
+    return result
+
+
 def confidence_bin(route, gap, agrees=True):
     return f"{route}-{int(agrees)}-{int(gap >= 1)}-{int(gap >= 3)}"
 
@@ -378,6 +475,9 @@ def publish(key, case, result, calibration, output, folder=None):
         "high" if probability >= .8 else "medium" if probability >= .5 else "low")
     if folder is not None:
         label = "low" if result.get("votes") else result["confidence"]
+        if "reviews" in result:
+            label = ("medium" if result["reviews"][-1]["confidence"] == "high"
+                     and result["initial"][0] == result["ranking"][0] else "low")
         if result.get("votes") and result["ranking"][0] == result["proposal"][0] and result["margin"] >= 2:
             label = "medium"
         result.pop("confidence_bin")
@@ -441,10 +541,12 @@ def run_original(args, catalog):
 
 
 def run_adaptive(args, catalog, rows):
-    output = OUT/"v3" if args.v3 else OUT
+    v4 = getattr(args, "v4", False)
+    output = OUT/"v4" if v4 else OUT/"v3" if args.v3 else OUT
     path = OUT/"calibration.json"
     if args.gemini:
-        budget = Budget(keys()[args.slot-1], args.slot, args.calls, args.delay, output)
+        budget = Budget(keys()[args.slot-1], args.slot, args.calls, args.delay, output,
+                        max_attempts=9 if v4 else MAX_ATTEMPTS)
     calibration = read(path) if not args.v3 and path.exists() else {}
     live = completed = pending = failures = 0
     for row in catalog.itertuples(index=False):
@@ -463,8 +565,9 @@ def run_adaptive(args, catalog, rows):
             if routed:
                 live += 1
                 budget.begin(key, args.seconds)
-                data = signals(folder, case, key, fresh=args.v3)
-                result = investigate(folder, case, data, key, budget, args.v3)
+                data = signals(folder, case, key, fresh=args.v3, detailed=v4)
+                result = (investigate_v4(folder, case, data, key, budget) if v4
+                          else investigate(folder, case, data, key, budget, args.v3))
             else:
                 result = local_result(case, args.v3)
             result["run_seconds"] = time.monotonic()-start
@@ -474,7 +577,7 @@ def run_adaptive(args, catalog, rows):
                 truth = row.root_cause_service
                 rank = order.index(truth)+1 if truth in order else 0
                 rows.append(dict(key=key, suite=row.suite, dataset=row.dataset, fault=row.fault,
-                                 system="V3", route=result["mode"], top=order[0], rank=rank,
+                                 system="V4" if v4 else "V3", route=result["mode"], top=order[0], rank=rank,
                                  hit=int(rank == 1), rr=1/rank if rank else 0))
             completed += 1
             if routed:
@@ -499,6 +602,7 @@ def run_adaptive(args, catalog, rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     policy = parser.add_mutually_exclusive_group()
+    policy.add_argument("--v4", action="store_true", help="Use symmetric evidence and independent Gemini verification")
     policy.add_argument("--v3", action="store_true", help="Use fresh telemetry, evidence voting and adaptive review")
     policy.add_argument("--original", action="store_true", help="Reproduce the two-call benchmark with fallbacks")
     parser.add_argument("--calls", type=int, help="Adaptive API attempt budget per run (default 5)")
@@ -515,6 +619,7 @@ def main():
     parser.add_argument("--close-budget", action="store_true",
                         help="Record pending routed cases as budget fallbacks without sending requests")
     args = parser.parse_args()
+    args.v3 = args.v3 or args.v4
     if args.v3 and not args.gemini:
         parser.error("V3 requires --gemini for fresh investigations")
     if args.original:
@@ -524,7 +629,7 @@ def main():
         if args.close_budget or args.retry:
             parser.error("Fallback options require --original. Adaptive runs resume automatically.")
         args.limit = 1 if args.limit is None else args.limit
-        args.calls = 5 if args.calls is None else args.calls
+        args.calls = (9 if args.v4 else 5) if args.calls is None else args.calls
         args.seconds = 420 if args.seconds is None else args.seconds
         if min(args.calls, args.seconds) < 1:
             parser.error("invalid time or call budget")

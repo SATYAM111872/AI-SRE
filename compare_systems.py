@@ -340,7 +340,7 @@ def evaluate_adaptive():
     # Preserve fresh V3 rows when refreshing older runs.
     if (OUT/"comparisons.csv").exists():
         saved = pd.read_csv(OUT/"comparisons.csv", dtype={"key": str})
-        frame = pd.concat([frame, saved[saved.system == "V3"]], ignore_index=True)
+        frame = pd.concat([frame, saved[saved.system.isin(["V3", "V4"])]], ignore_index=True)
     frame.to_csv(OUT/"comparisons.csv", index=False)
     lines = ["## Adaptive investigation (V2)", ""]
     breakdown = []

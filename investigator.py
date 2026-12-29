@@ -1,5 +1,6 @@
 """Bounded tool selection, evidence validation and incident reporting."""
 from collections import Counter, defaultdict
+import json
 import math
 import re
 
@@ -370,6 +371,11 @@ def markdown(key, case, result):
             if "first_unix" in r:
                 stamp = pd.to_datetime(r["first_unix"], unit="s", utc=True)
                 lines.append(f"  First matching incident log at {stamp}.")
+        if "reviews" in result:
+            lines += ["", "## Investigation stages", ""]
+            for vote in result["reviews"]:
+                name = view(case)[vote["ranking"][0]]["service"]
+                lines.append(f"- {vote['role'].capitalize()} selected {name} and cited {vote['query']}.")
         if "votes" in result:
             lines += ["", "## Competing hypotheses", ""]
             for role, vote in zip(("Investigator", "Critic", "Adjudicator"), result["votes"]):
@@ -406,7 +412,11 @@ def markdown(key, case, result):
                     selected = " (cited by Gemini)" if q["id"] == result["model_vote"]["query"] else ""
                 lines += [f"**{q['id']}** {q['tool']} for {q['service']}{selected}", ""]
                 obs = q["result"]
-                if "tool_id" in q and q["tool"] == "calls":
+                if q["tool"] == "comparison":
+                    lines.append("```json")
+                    lines.append(json.dumps(obs, indent=2))
+                    lines.append("```")
+                elif "tool_id" in q and q["tool"] == "calls":
                     lines += ["Before and after onset, 90 seconds per side. Durations use source units.", ""]
                     for edge in obs:
                         lines.append(f"- {edge['caller']} to {edge['callee']} had {edge['spans']} spans, "

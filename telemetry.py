@@ -1,5 +1,6 @@
 """Read-only RCAEval telemetry. Only numeric aggregates and service identifiers leave this module."""
 from collections import Counter, defaultdict
+from hashlib import sha256
 import re
 import math
 import time
@@ -215,7 +216,7 @@ CATEGORIES = {
 VARIABLE = re.compile(r"https?://\S+|[0-9a-f]{8,}[-\w]*|\d+|\s+")
 
 
-def errors(path, start, names):
+def errors(path, start, names, *, detailed=False):
     logs = pq.read_table(path, columns=["timestamp", "container_name", "message"],
                          filters=[("timestamp", ">=", start-180), ("timestamp", "<", start+180)])
     index = logs.select(["timestamp", "container_name"]).to_pandas()
@@ -250,12 +251,29 @@ def errors(path, start, names):
                                first_seconds=int(group.timestamp[during].min()-start),
                                categories=categories, mentions=dict(mentions.most_common(4)),
                                repeated_new_lines=sum(repeated), new_templates=len(repeated))
+        if detailed:
+            ranked = sorted(novel, key=lambda template: (template in prior, -novel[template], template))
+            events = []
+            for template in ranked[:5]:
+                subset = group.loc[templates == template]
+                post = subset[subset.timestamp >= start]
+                events.append(dict(pattern=sha256(template.encode()).hexdigest()[:12],
+                                   counts=[len(subset)-len(post), len(post)],
+                                   first_seconds=int(post.timestamp.min()-start),
+                                   kinds=[kind for kind, pattern in CATEGORIES.items()
+                                          if re.search(pattern, template)],
+                                   peers=[name for name in sorted(names-{service})
+                                          if re.search(r"(?<![\w-])" + re.escape(name) + r"(?![\w-])",
+                                                       template, re.I)][:4]))
+            output[service]["patterns"] = events
     return output
 
 
-def graph(path, start):
+def graph(path, start, *, detailed=False):
     """Child start assigns the window. Discard ambiguous parents and within-service links."""
     cols = ["traceID", "spanID", "parentSpanID", "serviceName", "startTimeMillis", "duration", "statusCode"]
+    if detailed and "operationName" in pq.read_schema(path).names:
+        cols.append("operationName")
     spans = pd.read_parquet(path, columns=cols, filters=[
         ("startTimeMillis", ">=", (start-90)*1000), ("startTimeMillis", "<", (start+90)*1000)])
     spans = spans.dropna(subset=["traceID", "spanID", "serviceName"]).drop_duplicates(
@@ -270,7 +288,7 @@ def graph(path, start):
     edges = []
     for (caller, callee), group in pairs.groupby(["caller", "callee"]):
         periods = [group[~group.during], group[group.during]]
-        if periods[1].empty:
+        if periods[1].empty and not detailed:
             continue
         sizes = list(map(len, periods))
         p95 = [round(float(p.duration.quantile(.95)), 3) if len(p) else None for p in periods]
@@ -278,6 +296,18 @@ def graph(path, start):
         bad = [int(p.bad.sum()) for p in periods]
         slowdown = max(0, math.log2(p95[1]/p95[0])) if min(sizes) >= 5 and min(p95) > 0 else 0
         delta = max(0, bad[1]/known[1]-bad[0]/known[0]) if min(known) >= 5 else 0
-        edges.append(dict(caller=caller, callee=callee, spans=sizes, p95=p95,
-                          known=known, errors=bad, change=round(min(4, slowdown+delta*4), 3)))
+        edge = dict(caller=caller, callee=callee, spans=sizes, p95=p95,
+                    known=known, errors=bad, change=round(min(4, slowdown+delta*4), 3))
+        if detailed and "operationName" in group:
+            operations = []
+            for name, spans_for_op in group.groupby("operationName"):
+                before, after = [spans_for_op[spans_for_op.during == phase] for phase in (False, True)]
+                operations.append(dict(operation=sha256(str(name).encode()).hexdigest()[:12],
+                                       spans=[len(before), len(after)],
+                                       known=[int(before.statusCode.count()), int(after.statusCode.count())],
+                                       errors=[int(before.bad.sum()), int(after.bad.sum())]))
+            edge["operations"] = sorted(operations, key=lambda op: (
+                -abs(op["errors"][1]-op["errors"][0]), -abs(op["spans"][1]-op["spans"][0]),
+                op["operation"]))[:3]
+        edges.append(edge)
     return sorted(edges, key=lambda e: (-e["change"], -e["spans"][1]))

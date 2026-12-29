@@ -20,6 +20,7 @@ Each version includes all decisions it makes for the same incidents. A pending r
 | V1 | 599/735 | 81.50% | 90.07% | 94.01% | 98.50% | 0.8812 |
 | V2 | 602/735 | 81.90% | 90.34% | 94.15% | 97.96% | 0.8826 |
 | V3 | 638/735 | 86.80% | 91.56% | 94.15% | 97.96% | 0.9093 |
+| V4 | 641/735 | 87.21% | 91.02% | 94.01% | 98.64% | 0.9120 |
 
 ## RE1
 
@@ -29,6 +30,7 @@ Each version includes all decisions it makes for the same incidents. A pending r
 | V1 | 318/375 | 84.80% | 92.00% | 96.00% | 99.73% | 0.9056 |
 | V2 | 318/375 | 84.80% | 92.00% | 96.00% | 99.73% | 0.9056 |
 | V3 | 345/375 | 92.00% | 94.67% | 96.00% | 98.67% | 0.9439 |
+| V4 | 345/375 | 92.00% | 94.67% | 96.00% | 98.67% | 0.9439 |
 
 ## RE2
 
@@ -38,6 +40,7 @@ Each version includes all decisions it makes for the same incidents. A pending r
 | V1 | 233/270 | 86.30% | 92.96% | 97.04% | 99.63% | 0.9158 |
 | V2 | 240/270 | 88.89% | 95.93% | 98.52% | 99.63% | 0.9355 |
 | V3 | 246/270 | 91.11% | 96.30% | 98.52% | 100.00% | 0.9480 |
+| V4 | 239/270 | 88.52% | 93.70% | 97.04% | 100.00% | 0.9294 |
 
 ## RE3
 
@@ -47,8 +50,22 @@ Each version includes all decisions it makes for the same incidents. A pending r
 | V1 | 48/90 | 53.33% | 73.33% | 76.67% | 90.00% | 0.6756 |
 | V2 | 44/90 | 48.89% | 66.67% | 73.33% | 85.56% | 0.6283 |
 | V3 | 47/90 | 52.22% | 64.44% | 73.33% | 88.89% | 0.6491 |
+| V4 | 57/90 | 63.33% | 67.78% | 76.67% | 94.44% | 0.7269 |
 
 <!-- rankings:end -->
+
+## V4 investigation
+
+The router and statistical ranking follow V3. Each Gemini-routed incident gets a side-by-side comparison of the candidate services. The comparison includes directional call counts, errors and latency, metric changes and onset, and the counts and service mentions of recurring log patterns.
+
+1. Gemini proposes a ranking and cites the evidence for its first choice.
+2. A second call independently reviews the same measurements for failure propagation. It receives no earlier vote.
+3. If the two disagree on the first choice or either expresses uncertainty, compute a deeper comparison for the leading hypotheses and the relative statistical leader. Gemini resolves the discrepancy using the expanded edge and operation evidence.
+4. Publish the final Gemini decision with its cited service and observations. Evidence voting from V3 is omitted on the V4 route, so the benchmark measures Gemini's decision directly.
+
+Log patterns and operations use opaque identifiers. A mentioned peer is a clue. Missing spans can reflect collection gaps. Completed stages are checkpointed by model and request inputs. The workflow uses no labels and trains no model.
+
+Run the fresh benchmark with `python gemini_agent.py --v4 --gemini --shuffle --limit 735 --calls 500`. Results and checkpoints are stored under `reports/investigation_v2/v4/`. The fresh run finished at 112/163 correct on the Gemini route. [The paired evaluation](AGENT_RESULTS.md#v4-fresh-evaluation) details where it gained and lost cases.
 
 ## V3 investigation
 

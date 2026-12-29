@@ -24,6 +24,7 @@ Across 735 incidents, Acc@1 rose from 592 to 637 correct (86.67%). The method fi
 | V1 | 599/735 | 81.50% | 90.07% | 94.01% | 98.50% | 0.8812 |
 | V2 | 602/735 | 81.90% | 90.34% | 94.15% | 97.96% | 0.8826 |
 | V3 | 638/735 | 86.80% | 91.56% | 94.15% | 97.96% | 0.9093 |
+| V4 | 641/735 | 87.21% | 91.02% | 94.01% | 98.64% | 0.9120 |
 
 ## RE1
 
@@ -33,6 +34,7 @@ Across 735 incidents, Acc@1 rose from 592 to 637 correct (86.67%). The method fi
 | V1 | 318/375 | 84.80% | 92.00% | 96.00% | 99.73% | 0.9056 |
 | V2 | 318/375 | 84.80% | 92.00% | 96.00% | 99.73% | 0.9056 |
 | V3 | 345/375 | 92.00% | 94.67% | 96.00% | 98.67% | 0.9439 |
+| V4 | 345/375 | 92.00% | 94.67% | 96.00% | 98.67% | 0.9439 |
 
 ## RE2
 
@@ -42,6 +44,7 @@ Across 735 incidents, Acc@1 rose from 592 to 637 correct (86.67%). The method fi
 | V1 | 233/270 | 86.30% | 92.96% | 97.04% | 99.63% | 0.9158 |
 | V2 | 240/270 | 88.89% | 95.93% | 98.52% | 99.63% | 0.9355 |
 | V3 | 246/270 | 91.11% | 96.30% | 98.52% | 100.00% | 0.9480 |
+| V4 | 239/270 | 88.52% | 93.70% | 97.04% | 100.00% | 0.9294 |
 
 ## RE3
 
@@ -51,10 +54,13 @@ Across 735 incidents, Acc@1 rose from 592 to 637 correct (86.67%). The method fi
 | V1 | 48/90 | 53.33% | 73.33% | 76.67% | 90.00% | 0.6756 |
 | V2 | 44/90 | 48.89% | 66.67% | 73.33% | 85.56% | 0.6283 |
 | V3 | 47/90 | 52.22% | 64.44% | 73.33% | 88.89% | 0.6491 |
+| V4 | 57/90 | 63.33% | 67.78% | 76.67% | 94.44% | 0.7269 |
 
 <!-- rankings:end -->
 
 ## How to interpret the scores
+
+- V4 compares fresh Gemini decisions against V3 on the same routed incidents. Its 572 local rankings matched V3. On the Gemini route it corrected 23 V3 mistakes and lost 20 V3 hits. The benchmark is used for development, so a gain still needs validation on independent incidents.
 
 - [V3](flow.md#v3-investigation) uses fixed rules and fresh Gemini calls. Ground truth enters only after a prediction is finalized.
 

@@ -2,6 +2,10 @@
 
 When checkout slows down, several services can show higher latency at once. Which one should an engineer inspect first? This project ranks likely causes, lets a Gemini agent choose read-only telemetry queries on ambiguous incidents, and writes a report with measurements and a suggested diagnostic check.
 
+## V4 investigation
+
+V4 gives Gemini comparable telemetry for each candidate, verifies the first diagnosis independently, and expands the evidence before resolving uncertain decisions. The statistical route follows V3. The fresh run got **641/735 correct (87.21%)** and **112/163 (68.71%)** on the Gemini route, up three cases from V3. See [the investigation flow](flow.md#v4-investigation).
+
 ## V3 investigation
 
 [V3](flow.md#v3-investigation) reads raw telemetry, uses relative metric ranking on the local route and asks Gemini to investigate ambiguous incidents. A deterministic evidence rule can promote a queried alternative. V3 requires no training, saved votes or fitted calibration. The fresh run placed the correct service first in **638/735 incidents (86.80%)**, up 36 cases from V2. [Run details](AGENT_RESULTS.md#v3-evaluation) include request counts and limitations.
@@ -30,6 +34,7 @@ Each system receives a score only after it covers every case in that table. **Co
 | V1 | 599/735 | 81.50% | 90.07% | 94.01% | 98.50% | 0.8812 |
 | V2 | 602/735 | 81.90% | 90.34% | 94.15% | 97.96% | 0.8826 |
 | V3 | 638/735 | 86.80% | 91.56% | 94.15% | 97.96% | 0.9093 |
+| V4 | 641/735 | 87.21% | 91.02% | 94.01% | 98.64% | 0.9120 |
 
 ## RE1
 
@@ -39,6 +44,7 @@ Each system receives a score only after it covers every case in that table. **Co
 | V1 | 318/375 | 84.80% | 92.00% | 96.00% | 99.73% | 0.9056 |
 | V2 | 318/375 | 84.80% | 92.00% | 96.00% | 99.73% | 0.9056 |
 | V3 | 345/375 | 92.00% | 94.67% | 96.00% | 98.67% | 0.9439 |
+| V4 | 345/375 | 92.00% | 94.67% | 96.00% | 98.67% | 0.9439 |
 
 ## RE2
 
@@ -48,6 +54,7 @@ Each system receives a score only after it covers every case in that table. **Co
 | V1 | 233/270 | 86.30% | 92.96% | 97.04% | 99.63% | 0.9158 |
 | V2 | 240/270 | 88.89% | 95.93% | 98.52% | 99.63% | 0.9355 |
 | V3 | 246/270 | 91.11% | 96.30% | 98.52% | 100.00% | 0.9480 |
+| V4 | 239/270 | 88.52% | 93.70% | 97.04% | 100.00% | 0.9294 |
 
 ## RE3
 
@@ -57,6 +64,7 @@ Each system receives a score only after it covers every case in that table. **Co
 | V1 | 48/90 | 53.33% | 73.33% | 76.67% | 90.00% | 0.6756 |
 | V2 | 44/90 | 48.89% | 66.67% | 73.33% | 85.56% | 0.6283 |
 | V3 | 47/90 | 52.22% | 64.44% | 73.33% | 88.89% | 0.6491 |
+| V4 | 57/90 | 63.33% | 67.78% | 76.67% | 94.44% | 0.7269 |
 
 <!-- rankings:end -->
 
