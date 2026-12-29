@@ -22,6 +22,7 @@ Each version includes all decisions it makes for the same incidents. A pending r
 | V3 | 638/735 | 86.80% | 91.56% | 94.15% | 97.96% | 0.9093 |
 | V4 | 641/735 | 87.21% | 91.02% | 94.01% | 98.64% | 0.9120 |
 | V5 | 699/735 | 95.10% | 97.41% | 98.10% | 99.46% | 0.9678 |
+| V6 | 702/735 | 95.51% | 97.96% | 98.37% | 99.46% | 0.9711 |
 
 ## RE1
 
@@ -33,6 +34,7 @@ Each version includes all decisions it makes for the same incidents. A pending r
 | V3 | 345/375 | 92.00% | 94.67% | 96.00% | 98.67% | 0.9439 |
 | V4 | 345/375 | 92.00% | 94.67% | 96.00% | 98.67% | 0.9439 |
 | V5 | 354/375 | 94.40% | 96.53% | 97.07% | 98.93% | 0.9604 |
+| V6 | 354/375 | 94.40% | 96.53% | 97.07% | 98.93% | 0.9604 |
 
 ## RE2
 
@@ -44,6 +46,7 @@ Each version includes all decisions it makes for the same incidents. A pending r
 | V3 | 246/270 | 91.11% | 96.30% | 98.52% | 100.00% | 0.9480 |
 | V4 | 239/270 | 88.52% | 93.70% | 97.04% | 100.00% | 0.9294 |
 | V5 | 255/270 | 94.44% | 97.78% | 98.89% | 100.00% | 0.9674 |
+| V6 | 258/270 | 95.56% | 99.26% | 99.63% | 100.00% | 0.9762 |
 
 ## RE3
 
@@ -55,8 +58,50 @@ Each version includes all decisions it makes for the same incidents. A pending r
 | V3 | 47/90 | 52.22% | 64.44% | 73.33% | 88.89% | 0.6491 |
 | V4 | 57/90 | 63.33% | 67.78% | 76.67% | 94.44% | 0.7269 |
 | V5 | 90/90 | 100.00% | 100.00% | 100.00% | 100.00% | 1.0000 |
+| V6 | 90/90 | 100.00% | 100.00% | 100.00% | 100.00% | 1.0000 |
 
 <!-- rankings:end -->
+
+## V6 investigation agent
+
+V6 uses V5's routing and metric ranking as a fixed starting point. The application controls the available tools and the call budget. Gemini chooses which measurements to inspect, which alternative to test, and whether the investigation should continue.
+
+```mermaid
+flowchart TD
+    A[Read telemetry and supplied incident time] --> B[Freeze route and compute V5 ranking]
+    B --> C{Review needed?}
+    C -->|No| D[Return local top five]
+    C -->|Yes| E[Gemini proposes two hypotheses and selects two tools]
+    E --> F[Execute the selected read-only queries]
+    F --> G[Gemini cites two services and selects a next step]
+    G -->|One more test| H[Execute an unused tool and obtain final decision]
+    H --> I{Stopping decision}
+    G -->|Stop| I
+    I -->|Conclude| J[Record diagnosis]
+    I -->|Human review| K[Flag provisional diagnosis]
+    D --> L[Verify observations and save report]
+    J --> L
+    K --> L
+    L --> M[Compare frozen predictions with labels]
+```
+
+1. **Select.** The prompt contains service names, metric profiles, the statistical top five and a finite menu of service and tool pairs. The model selects a check for the statistical leader and another for a different service. It proposes a possible mechanism for each. It receives no raw log messages, operation names, file paths or labels.
+2. **Inspect.** Read only the requested tool outputs into the conversation. `window` returns medians from the minute before onset and the following two minutes. `errors` compares 180 seconds per side, including category counts, peer mentions and normalized pattern identifiers. `calls` uses 90 seconds per side and up to four directed links, including counts, p95 duration, known statuses and operation summaries. An empty observation is inconclusive. The initial extraction still computes broad summaries across available sources.
+3. **Decide.** Gemini ranks two different inspected services by citing their query IDs. It estimates the probability of its first choice and explains its interpretation. It may conclude, request human review, or choose an unused query. In the last case it receives the extra result and makes one final decision. A flag for human review retains a scored provisional prediction. No remediation runs.
+4. **Publish.** The model determines the first two positions, and the prior fills remaining positions through five without duplicates. Reports distinguish the model's proposed mechanism from the application's measurement-based action. The published confidence label is qualitative. Only the model's numeric estimate is used for calibration metrics.
+5. **Recover.** Each stage is saved under a digest of the model and complete request. A failed stage stays pending. Resume with the same command to reuse matching stages. Each attempt is recorded even if it fails. A completed report is skipped. Use a separate archived run directory before a fresh experiment that changes the policy.
+
+### Observability and replay
+
+The V6 run directory is `reports/investigation_v2/v6/`. The single-case pilot and the batch use the same checkpoints.
+
+- `agent/` contains the incident JSON and Markdown. `rounds/` stores validated replies and request digests. `pending/` records failures and their resolution.
+- `requests.jsonl` records timestamps, key slot numbers, incident IDs, stage, status, duration, cooldown and available token usage. Credentials stay local.
+- `python compare_systems.py --progress` reads completed reports and the request ledger without calling Gemini. A running score covers only completed cases.
+- `python compare_systems.py --v6` reconstructs the route, candidate order and tool results from raw files. It reuses the saved responses with network calls disabled and fails on a digest, evidence or ranking discrepancy. It writes `metrics.json`, `cases.csv`, `tools.csv`, `confusion.csv` and a persistent `human_review.csv`.
+- Start the [Streamlit dashboard](README.md#streamlit-dashboard) with `python -m streamlit run dashboard.py --server.address 127.0.0.1`. The sidebar filters the scores, incident list and tool usage. P50 is the median and P95 is the 95th percentile. Both use the individual measurements in each group. Diagnosis and API times are in seconds, and tool times are in milliseconds. The API reliability table covers the entire request ledger. Outcomes include statistical corrections and regressions, first-choice errors, human review flags, extra checks and API errors. Search matches incident IDs, the statistical leader, the prediction or the label.
+- The human review worksheet keeps the service label hidden. For `V6`, assess the measurement-based hypothesis. For `explanation`, check the model's claims against the observations. For `tool_selection` and `stop`, ask whether the checks distinguish the alternatives and whether uncertainty warrants escalation. For `action`, assess the suggested check. Mark each judgment `supported`, `unsupported` or `unclear` and rerun the evaluator. Unreviewed and unclear rows stay outside the unsupported rate.
+- Each worker uses a fixed slot. `--slots 4 5 6` partitions the remaining incidents and divides the invocation budget across those configured slots. Resume after a rate limit or service outage. A successful model round can require multiple HTTP attempts.
 
 ## V5 investigation
 

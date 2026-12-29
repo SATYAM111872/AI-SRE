@@ -12,6 +12,8 @@ from telemetry import errors, extract, graph
 
 ROOT = REPORTS / "investigation_v1"
 OUT = REPORTS / "investigation_v2"
+AGENT_VERSION = "V6"
+AGENT_PROFILE = AGENT_VERSION.lower()
 
 
 def case_id(name):

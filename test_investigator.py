@@ -8,13 +8,14 @@ from unittest.mock import patch
 
 import pandas as pd
 
+import compare_systems
 import gemini_agent
 from investigator import evidence_vote, choose, execute_plan, needs_model, parse_vote, rerank, validate
 import sre_flow
 from telemetry import (dependencies, errors, extract, graph, incident_profile, profile_evidence,
                        profile_order, propagation, rank_relative, timeline)
 from verify_evidence import check_records
-from compare_systems import calibrate, measure, paired
+from compare_systems import calibrate, measure, paired, paired_changes
 from evaluate_all_baseline import ranking_sections, update_results
 
 
@@ -114,6 +115,53 @@ class IncidentTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             execute_plan(self.folder, case, {"queries": [{"tool": "errors", "id": "E1"}]})
 
+    def test_agent_verifies_the_saved_report_and_counts_retries(self):
+        from argparse import Namespace
+        root = self.folder.parent
+        output = root/"v6"
+        pd.DataFrame({"time": range(12), "web_cpu": [1]*6+[1.2]*6,
+                      "cart_cpu": [1]*6+[1.1]*6}).to_parquet(self.folder/"metrics.parquet")
+        pd.DataFrame({"timestamp": [5, 6], "container_name": ["web"]*2,
+                      "message": ["private message"]*2}).to_parquet(self.folder/"logs.parquet")
+        catalog = pd.DataFrame([dict(case=self.folder.name, suite="sample", dataset="fixture",
+                                     fault="cpu", inject_time=6, root_cause_service="cart")])
+        args = Namespace(v3=True, profile="v6", gemini=True, slot=1, calls=4, seconds=60, delay=0, limit=1)
+        replies = [dict(status="503"), dict(status="200", tokens=12, answer=dict(
+            primary="T1", rival="T3", hypothesis="resource pressure", alternative="network delay")),
+            dict(status="200", tokens=18, answer=dict(first="Q1", second="Q2", cause="resource pressure",
+                 probability=75, explanation="Higher CPU usage on web.", next_step="human_review"))]
+        for module in (gemini_agent, compare_systems):
+            self.enterContext(patch.object(module, "DATA", root))
+            self.enterContext(patch.object(module, "OUT", root))
+        self.enterContext(patch.object(compare_systems, "AGENT", output))
+        self.enterContext(patch.object(compare_systems, "cases", return_value=catalog))
+        self.enterContext(patch("gemini_agent.keys", return_value=["dummy"]))
+        self.enterContext(patch("gemini_agent.time.sleep"))
+        send = self.enterContext(patch("gemini_agent.transport", side_effect=replies))
+        rows = []
+        with patch("builtins.print"):
+            gemini_agent.run_adaptive(args, catalog, rows)
+            compare_systems.evaluate_agent()
+        self.assertEqual(send.call_count, 3)
+        metrics = json.loads((output/"metrics.json").read_text())
+        self.assertEqual(rows[0]["system"], "V6")
+        self.assertEqual(metrics["system"], "V6")
+        for timing in (metrics["overall"], *metrics["api"].values(), *metrics["tools"].values()):
+            self.assertLessEqual(timing["p50_seconds"], timing["p95_seconds"])
+        self.assertEqual(metrics["overall"]["p50_seconds"], metrics["overall"]["median_seconds"])
+        self.assertEqual(metrics["api"]["all"]["retries"], 1)
+        self.assertEqual(metrics["overall"]["known_tokens"], 30)
+        self.assertEqual(metrics["overall"]["mrr_at_5"], .5)
+        self.assertEqual(metrics["overall"]["investigation"]["error_stage"]["ranked_second"], 1)
+        self.assertEqual(metrics["overall"]["investigation"]["errors_sent_for_review"], 1)
+        self.assertIsNone(metrics["human_review"]["explanation"]["unsupported_rate"])
+        path = next((output/"agent").glob("*.json"))
+        report = json.loads(path.read_text())
+        report["recommended_action"] = "Incorrect action"
+        path.write_text(json.dumps(report))
+        with self.assertRaisesRegex(ValueError, "recommended_action"):
+            compare_systems.evaluate_agent()
+
     def test_link_never_crosses_trace_boundary(self):
         spans = [
             ("a", "1", "", "web"), ("a", "2", "1", "cart"),
@@ -200,6 +248,48 @@ class AdaptiveTest(unittest.TestCase):
         self.budget = gemini_agent.Budget("dummy", 1, 5, 0)
         self.budget.begin("abc", 420)
 
+    def test_investigator_selects_tools_and_replays_the_optional_followup(self):
+        case = dict(start=10, sources=["metrics", "logs"], baseline=["web", "db"],
+                    multi=["web", "db"], expanded=True,
+                    evidence=[dict(service=s, indicator="cpu", weight=1, id="E"+s,
+                                   source="metrics", before=1, after=2) for s in ("web", "db")])
+        plan = dict(primary="T1", rival="T4", hypothesis="network delay", alternative="local exception")
+        inspect = dict(first="Q1", second="Q2", cause="network delay", probability=60,
+                       next_step="T3", explanation="Check a second window.")
+        final = dict(inspect, first="Q3", second="Q1", probability=55, next_step="human_review")
+        self.transport.side_effect = [dict(status="200", answer=a) for a in
+                                      (plan, inspect, dict(final, second="Q2"), final)]
+        run = gemini_agent.investigate_tools
+        args = (self.path, case, {}, case["baseline"], "relative", "abc")
+        with patch("investigator.metric_window", return_value={"values": {"cpu": [1,2,2]}}), patch(
+                "gemini_agent.errors", return_value={}) as logs, patch("gemini_agent.graph") as traces:
+            report = run(*args, self.budget, self.path)
+            self.assertEqual(logs.call_count, 1)
+            traces.assert_not_called()
+            replay = run(*args, None, self.path)
+            with self.assertRaisesRegex(ValueError, "stale"):
+                run(self.path, case, {"web": {"cpu_ratio": 2}}, *args[3:], None, self.path)
+        self.assertEqual(report["queries"], replay["queries"])
+        self.assertEqual([q["tool_id"] for q in report["queries"]], ["T1", "T4", "T3"])
+        self.assertEqual(report["ranking"], ["db", "web"])
+        self.assertEqual(report["stop"], "human_review")
+        self.assertEqual(report["rounds"], 3)
+        self.assertEqual(self.transport.call_count, 4)
+        prompts = [json.loads(c.args[1]["contents"][0]["parts"][0]["text"])
+                   for c in self.transport.call_args_list]
+        self.assertFalse(prompts[0]["results"])
+        self.assertEqual(list(prompts[1]["results"]), ["Q1","Q2"])
+        self.assertFalse(prompts[2]["menu"])
+        self.assertNotIn("root_cause_service", str(prompts))
+
+    def test_agent_paired_changes_skip_unavailable_history(self):
+        frame = pd.DataFrame(dict(truth=["a"]*5, previous=["a", "b", "b", "a", None],
+                                  prediction=["b", "a", "c", "a", "a"],
+                                  correct=[False, True, False, True, True]))
+        changes = paired_changes(frame, "previous")
+        self.assertEqual(changes, dict(n=4, previous_correct=2, changed=3, fixed=1, regressed=1,
+                                       net=0, correction_rate=.5, regression_rate=.5))
+
     def test_ranking_tables_separate_suites_and_pending_cases(self):
         original = pd.DataFrame({"method": ["baseline"]*3 + ["agent"]*3,
                                  "incident": ["a", "b", "c"]*2, "suite": ["RE1", "RE2", "RE3"]*2,
@@ -223,6 +313,7 @@ class AdaptiveTest(unittest.TestCase):
         live = adaptive.assign(system="V3", rank=[1, 1, 1])
         combined = ranking_sections(original, pd.concat([adaptive, live]))
         self.assertIn("| V3 | 3/3 | 100.00%", combined)
+        self.assertIn("| V6 | 3/3 | 100.00%", ranking_sections(original, live.assign(system="V6")))
         self.assertIn("| V2 | 2/3 | 66.67%", combined)
         adaptive.loc[2, "key"] = "unknown"
         with self.assertRaises(ValueError):

@@ -16,9 +16,9 @@ from gemini_transport import keys
 from investigator import (TOOLS, choose, diagnose, evidence_vote, execute_plan,
                           followup, investigation_context, markdown, needs_model, observe, options,
                           parse_vote, rerank, support, validate, view)
-from telemetry import extract, incident_profile, profile_evidence, profile_order, rank_relative, timeline
+from telemetry import errors, extract, graph, incident_profile, profile_evidence, profile_order, rank_relative, timeline
 from verify_evidence import audit, check_records
-from prepare_cases import OUT, ROOT, case_id, cases, read, save, signals
+from prepare_cases import AGENT_PROFILE, OUT, ROOT, case_id, cases, read, save, signals
 from sre_flow import DATA
 
 MODEL = "gemini-3.5-flash-lite"
@@ -197,12 +197,54 @@ class Pending(Exception):
     """No valid decision is available. Preserve any completed rounds."""
 
 
+MECHANISMS = ["process transition", "resource pressure", "network delay", "local exception",
+              "dependency failure", "traffic change", "monitoring gap", "uncertain"]
+STOP = ["conclude", "human_review"]
+TOOL_PROMPT = """Investigate the origin of a service incident. The metric ranking is a prior.
+memory_pulse gives prior 120s median, first 120s p95 and full incident median. A transient
+memory peak plus a CPU burst or isolated loss of CPU sample coverage can signal a process
+transition, even if only callers report errors. Consider instrumentation loss too.
+Ratios compare incident and prior medians, except early p95 versus prior 120s median.
+High proportional tail latency can locate a dependency even when callers have more errors.
+window reads minute medians, errors checks log rates and novel patterns over 180s each side,
+calls compares caller to callee span statistics over 90s each side. Pairs are [before,after].
+Missing results or statuses are inconclusive. Use only supplied identifiers. Return JSON. """
+
+
+def tool_schema(stage, ctx):
+    def enum(items):
+        return {"type": "STRING", "enum": list(items)}
+
+    if stage == "select":
+        lead = ctx["statistical_order"][0]
+        fields = dict(hypothesis=enum(MECHANISMS), alternative=enum(MECHANISMS),
+                      primary=enum(i for i, q in ctx["menu"].items() if q["service"] == lead),
+                      rival=enum(i for i, q in ctx["menu"].items() if q["service"] != lead))
+        instruction = ("Choose a primary tool for the leader and a rival tool for the most plausible "
+                       "alternative service. Propose one possible mechanism for each.")
+    else:
+        choices = STOP + (list(ctx["menu"]) if stage == "inspect" else [])
+        fields = dict(first=enum(ctx["results"]), second=enum(ctx["results"]), next_step=enum(choices),
+                      cause=enum(MECHANISMS), probability={"type": "INTEGER", "minimum": 0, "maximum": 100},
+                      explanation={"type": "STRING"})
+        instruction = ("Cite the Q ID for the most likely origin in first and a DIFFERENT service's Q ID "
+                       "in second. Give the estimated probability (0-100) for the leading service. "
+                       "Explain briefly which measurements distinguish the two, and any uncertainty. "
+                       "Choose conclude for sufficient support, human_review if unresolved, or an unused "
+                       "T ID for one further discriminating measurement if available. "
+                       "The final round must stop. Treat an earlier choice as provisional.")
+    return TOOL_PROMPT + instruction, {"type": "OBJECT", "properties": fields, "required": list(fields)}
+
+
 def payload(stage, context):
     text = json.dumps(context, separators=(",", ":"), allow_nan=False)
     if len(text) > (48000 if stage in V4_INSTRUCTIONS or "cards" in context else 18000):
         raise Pending("oversized context")
     plan = stage == "plan"
-    if "cards" in context:
+    prompt = PLAN if plan else DECIDE
+    if stage in ("select", "inspect", "resolve"):
+        prompt, spec = tool_schema(stage, context)
+    elif "cards" in context:
         names = list(context["cards"])
         spec = {"type": "OBJECT", "required": ["ranking", "confidence"], "properties": {
             "ranking": {"type": "ARRAY", "minItems": min(3, len(names)), "maxItems": min(5, len(names)),
@@ -214,7 +256,6 @@ def payload(stage, context):
                         "items": {"type": "STRING", "enum": list(context["menu"])}}}}
     else:
         spec = schema(stage, context)
-    prompt = PLAN if plan else DECIDE
     if "cards" in context:
         prompt = PROFILE_PROMPT
     if stage in V4_INSTRUCTIONS:
@@ -545,6 +586,86 @@ def investigate_profile(case, context, records, key, budget, output):
     return result
 
 
+def tool_candidates(case, order):
+    visible = view(dict(case, expanded=False))
+    return list(dict.fromkeys(order[:5] + case["multi"][:5] + [r["service"] for r in visible.values()]))
+
+
+def investigate_tools(folder, case, profile, order, reason, key, budget, output):
+    """The model controls both the first pair of tests and the optional next action."""
+    path = output/"rounds"/(key+".json")
+    saved = read(path) if path.exists() else {}
+    names = tool_candidates(case, order)
+    menu = {}
+    for name in names:
+        for source in case["sources"]:
+            menu[f"T{len(menu)+1}"] = dict(service=name, tool=TOOLS[source])
+    ctx = dict(statistical_order=order[:5], method=reason, profiles={s: profile.get(s, {}) for s in names},
+               menu=menu, results={})
+    history, queries, durations, data = {}, [], [], {}
+
+    def ask(stage):
+        body = payload(stage, ctx)
+        spec = body["generationConfig"]["responseSchema"]["properties"]
+        digest = hashlib.sha256(json.dumps([MODEL, body], sort_keys=True).encode()).hexdigest()
+
+        def validate_answer(answer):
+            if not isinstance(answer, dict) or set(answer) != set(spec):
+                raise ValueError("Invalid decision fields")
+            if any(answer[k] not in v["enum"] for k, v in spec.items() if "enum" in v):
+                raise ValueError("Unknown choice")
+            if stage != "select":
+                if ctx["results"][answer["first"]]["service"] == ctx["results"][answer["second"]]["service"]:
+                    raise ValueError("Expected competing services")
+                if (type(answer["probability"]) is not int or not 0 <= answer["probability"] <= 100
+                        or not isinstance(answer["explanation"], str) or not answer["explanation"].strip()):
+                    raise ValueError("Invalid probability or explanation")
+
+        if saved.get(stage+"_input") != digest or stage not in saved:
+            if budget is None:
+                raise ValueError(f"Missing or stale {stage} checkpoint for {key}")
+            saved[stage] = budget.ask(stage, ctx, validate_answer)
+            saved[stage+"_input"] = digest
+            save(path, saved)
+        validate_answer(saved[stage])
+        history[stage] = saved[stage]
+        return saved[stage]
+
+    def inspect(tool_id):
+        t = time.perf_counter()
+        spec = menu[tool_id]
+        if spec["tool"] == "errors" and "logs" not in data:
+            data["logs"] = errors(folder/"logs.parquet", case["start"], set(names), detailed=True)
+        if spec["tool"] == "calls" and "edges" not in data:
+            data["edges"] = graph(folder/"traces.parquet", case["start"], detailed=True)
+        q, = observe(folder, case, data, menu, [tool_id], len(queries))
+        durations.append(time.perf_counter()-t)
+        queries.append(q)
+        ctx["results"][q["id"]] = dict(**menu.pop(tool_id), result=q["result"])
+
+    plan = ask("select")
+    ctx["plan"] = plan
+    inspect(plan["primary"])
+    inspect(plan["rival"])
+    answer = ask("inspect")
+    if answer["next_step"] not in STOP:
+        inspect(answer["next_step"])
+        ctx["previous"] = {k: answer[k] for k in ("first", "second", "cause")}
+        ctx["menu"] = {}
+        answer = ask("resolve")
+    pair = [ctx["results"][answer[k]]["service"] for k in ("first", "second")]
+    records = {}
+    for r in sorted(case["evidence"], key=lambda r: ("values" not in r, -r["weight"])):
+        records.setdefault(r["service"], r["id"])
+    decision = dict(ranking=list(dict.fromkeys(pair+order))[:5], citations=[records[s] for s in pair],
+                    query=answer["first"], confidence="low")
+    report = diagnose(case, decision, queries)
+    report.update(mode="gemini", model=MODEL, history=history, rounds=len(history), tool_seconds=durations,
+                  confidence_bin=confidence_bin("gemini", 0), stop=answer["next_step"],
+                  confidence="medium" if answer["next_step"]=="conclude" and answer["probability"]>=80 else "low")
+    return report
+
+
 def confidence_bin(route, gap, agrees=True):
     return f"{route}-{int(agrees)}-{int(gap >= 1)}-{int(gap >= 3)}"
 
@@ -644,7 +765,7 @@ def run_adaptive(args, catalog, rows):
     path = OUT/"calibration.json"
     if args.gemini:
         budget = Budget(keys()[args.slot-1], args.slot, args.calls, args.delay, output,
-                        max_attempts=9 if v4 else MAX_ATTEMPTS)
+                        max_attempts=9 if v4 or version == AGENT_PROFILE else MAX_ATTEMPTS)
     calibration = read(path) if not args.v3 and path.exists() else {}
     live = completed = pending = failures = 0
     for row in catalog.itertuples(index=False):
@@ -667,14 +788,17 @@ def run_adaptive(args, catalog, rows):
             if routed:
                 live += 1
                 budget.begin(key, args.seconds)
-                data = signals(folder, case, key, fresh=args.v3, detailed=v4)
-                if version:
-                    context, records = profile_context(case, profile, order, reason, data)
-                    result = investigate_profile(case, context, records, key, budget, output)
-                elif v4:
-                    result = investigate_v4(folder, case, data, key, budget)
+                if version == AGENT_PROFILE:
+                    result = investigate_tools(folder, case, profile, order, reason, key, budget, output)
                 else:
-                    result = investigate(folder, case, data, key, budget, args.v3)
+                    data = signals(folder, case, key, fresh=args.v3, detailed=v4)
+                    if version == "v5":
+                        context, records = profile_context(case, profile, order, reason, data)
+                        result = investigate_profile(case, context, records, key, budget, output)
+                    elif v4:
+                        result = investigate_v4(folder, case, data, key, budget)
+                    else:
+                        result = investigate(folder, case, data, key, budget, args.v3)
             elif version:
                 result = diagnose(dict(case, baseline=order), method="baseline")
                 result.update(mode="local", confidence_bin=confidence_bin("local", 0))
@@ -689,7 +813,8 @@ def run_adaptive(args, catalog, rows):
                 truth = row.root_cause_service
                 rank = order.index(truth)+1 if truth in order else 0
                 rows.append(dict(key=key, suite=row.suite, dataset=row.dataset, fault=row.fault,
-                                 system=output.name.upper(), route=result["mode"], top=order[0], rank=rank,
+                                 system=output.name.upper(),
+                                 route=result["mode"], top=order[0], rank=rank,
                                  hit=int(rank == 1), rr=1/rank if rank else 0))
             completed += 1
             if routed:
@@ -714,6 +839,8 @@ def run_adaptive(args, catalog, rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     policy = parser.add_mutually_exclusive_group()
+    policy.add_argument("--"+AGENT_PROFILE, "--agent", dest="profile", action="store_const", const=AGENT_PROFILE,
+                        help="Investigate two competing services with model-selected tools and optional follow-up")
     policy.add_argument("--v5", dest="profile", action="store_const", const="v5",
                         help="Compare process transitions, coverage and proportional latency with Gemini")
     policy.add_argument("--v4", action="store_true", help="Use symmetric evidence and independent Gemini verification")

@@ -8,13 +8,13 @@ import numpy as np
 import pandas as pd
 
 from evaluate_all_baseline import REPORT, ranking_metrics, refresh_rankings, update_results
-from gemini_agent import MODEL, confidence_bin, ledger, local_result
+from gemini_agent import MODEL, confidence_bin, investigate_tools, ledger, local_result, tool_candidates
 from investigator import (add_uncertainty, diagnose, markdown, needs_model, observe, options,
                           rerank, support)
-from prepare_cases import DATA, OUT, ROOT, case_id, cases, read, save, signals
+from prepare_cases import AGENT_PROFILE, AGENT_VERSION, DATA, OUT, ROOT, case_id, cases, read, save, signals
 from sre_flow import REPORTS
-from telemetry import errors, graph
-from verify_evidence import audit, replay_queries
+from telemetry import errors, extract, graph, incident_profile, profile_evidence, profile_order
+from verify_evidence import audit, check_records, replay_queries
 
 METHODS = ("baseline", "multi", "agent")
 
@@ -24,9 +24,15 @@ def classification(group):
     truth, predicted = Counter(group.truth), Counter(group.prediction)
     correct = Counter(group.loc[group.correct, "truth"])
     n = len(truth)
-    return dict(macro_precision=sum(correct[s]/max(predicted[s], 1) for s in truth)/n,
-                macro_recall=sum(correct[s]/truth[s] for s in truth)/n,
-                macro_f1=sum(2*correct[s]/(predicted[s]+truth[s]) for s in truth)/n)
+    scores = {s: (correct[s]/max(predicted[s], 1), correct[s]/truth[s],
+                  2*correct[s]/(predicted[s]+truth[s])) for s in truth}
+    result = {}
+    for i, name in enumerate(("precision", "recall", "f1")):
+        result["macro_"+name] = sum(v[i] for v in scores.values())/n
+        result["weighted_"+name] = sum(truth[s]*v[i] for s, v in scores.items())/len(group)
+        result["micro_"+name] = sum(correct.values())/len(group)
+    result["balanced_accuracy"] = result["macro_recall"]
+    return result
 
 
 def measure(group):
@@ -44,6 +50,7 @@ def measure(group):
                 unsupported_fact_rate=float(1-group.verified.sum()/group.facts.sum()) if group.facts.sum() else None,
                 evidence_on_true_service=float(group.loc[hits, "facts"].sum()/group.facts.sum()) if group.facts.sum() else None,
                 mean_seconds=float(seconds.mean()), median_seconds=float(seconds.median()),
+                p50_seconds=float(seconds.median()),
                 p95_seconds=float(seconds.quantile(.95)), maximum_seconds=float(seconds.max()),
                 calls=int(group.calls.sum()), tool_calls=int(group.tool_calls.sum()),
                 calls_per_incident=float(group.calls.mean()),
@@ -117,7 +124,11 @@ def paired_interval(data):
                       columns="method", values="correct")
     if "agent" not in rows or rows.agent.isna().any():
         return None
-    diff = rows.agent.astype(int) - rows.baseline.astype(int)
+    return cluster_interval(rows.agent.astype(int) - rows.baseline.astype(int), "change")
+
+
+def cluster_interval(diff, metric):
+    """Bootstrap within each application and suite, keeping repeated injections together."""
     clusters = diff.groupby(level=["dataset", "truth", "fault"]).agg(["sum", "size"])
     rng = np.random.default_rng(42)
     totals = np.zeros((5000, 2))
@@ -125,12 +136,12 @@ def paired_interval(data):
         draws = rng.integers(0, len(block), (5000, len(block)))
         totals += block.to_numpy()[draws].sum(axis=1)
     lo, hi = np.quantile(totals[:, 0] / totals[:, 1], [.025, .975])
-    return dict(groups=len(clusters), change=float(diff.mean()), low=float(lo), high=float(hi))
+    return dict(groups=len(clusters), low=float(lo), high=float(hi), **{metric: float(diff.mean())})
 
 
-def human_review(data):
+def human_review(data, output=ROOT):
     """Preserve reviewer judgments across reruns. An edited prediction requires a new review."""
-    path = ROOT / "human_review.csv"
+    path = output / "human_review.csv"
     labels = ["supported", "unsupported", "unclear"]
     rows = data[["incident", "method", "prediction", "hypothesis", "indicator"]].copy()
     rows["review_id"] = [hashlib.sha256("|".join(r).encode()).hexdigest()[:20]
@@ -311,7 +322,7 @@ def calibrate(examples, groups, targets=None):
 
 def calibration_metrics(frame):
     brier = ((frame.hit-frame.p)**2).mean()
-    ece = sum(len(g)*abs(g.hit.mean()-g.p.mean()) for _, g in frame.groupby((frame.p*10).astype(int)))
+    ece = sum(len(g)*abs(g.hit.mean()-g.p.mean()) for _, g in frame.groupby((frame.p*10).astype(int).clip(upper=9)))
     return brier, ece/len(frame)
 
 
@@ -337,10 +348,10 @@ def evaluate_adaptive():
     for record in rows:
         record["p"] = calibration[record["key"]].get(record["bucket"], {}).get("probability")
     frame = pd.DataFrame(rows)
-    # Preserve fresh V3 rows when refreshing older runs.
+    # Preserve live decisions when refreshing older runs.
     if (OUT/"comparisons.csv").exists():
         saved = pd.read_csv(OUT/"comparisons.csv", dtype={"key": str})
-        frame = pd.concat([frame, saved[saved.system.isin(["V3", "V4", "V5"])]], ignore_index=True)
+        frame = pd.concat([frame, saved[saved.system.isin(["V3", "V4", "V5", AGENT_VERSION])]], ignore_index=True)
     frame.to_csv(OUT/"comparisons.csv", index=False)
     lines = ["## Adaptive investigation (V2)", ""]
     breakdown = []
@@ -373,6 +384,281 @@ def evaluate_adaptive():
     refresh_rankings(REPORT, adaptive=frame)
     update_results("adaptive", "\n".join(lines))
     print("\n".join(lines))
+
+
+AGENT = OUT/AGENT_PROFILE
+
+
+def agent_case(row, requests):
+    """Reconstruct the decision from raw files and frozen replies. No live budget is supplied."""
+    key = case_id(row.case)
+    path = AGENT/"agent"/(key+".json")
+    report = read(path)
+    folder = DATA/row.case
+    case = extract(folder, int(row.inject_time))
+    routed = needs_model(case)
+    profile = incident_profile(folder, case)
+    order, method = profile_order(case, profile)
+    case = profile_evidence(case, profile)
+    checks = check_records(folder, case["start"], report["evidence"])
+    if (report["incident_id"] != key or report["incident_start_unix"] != case["start"]
+            or not audit(case, report) or not all(checks.values()) or report["statistical_order"] != order[:5]
+            or report["statistical_method"] != method or report["mode"] != ("gemini" if routed else "local")):
+        raise ValueError(f"Invalid report or route {key}")
+    queries = report.get("queries", [])
+    decisions = report.get("history", {})
+    if routed:
+        replay = investigate_tools(folder, case, profile, order, method, key, None, AGENT)
+        replay["decision"]["confidence"] = replay["confidence"]
+    else:
+        replay = diagnose(dict(case, baseline=order), method="baseline")
+    for field, value in replay.items():
+        if field not in ("tool_seconds", "confidence_bin") and report[field] != value:
+            raise ValueError(f"Investigation replay failed for {key} at {field}")
+    if len(report.get("tool_seconds", [])) != len(queries) or (not routed and decisions):
+        raise ValueError(f"Unexpected tool history for {key}")
+    truth = row.root_cause_service
+    rank = report["ranking"]
+    v5 = OUT/"v5"/"agent"/path.name
+    previous = read(v5) if v5.exists() else None
+    if previous and (previous["mode"] != report["mode"] or previous["statistical_order"] != order[:5]):
+        raise ValueError(f"V5 comparison mismatch for {key}")
+    names = {q["id"]: q["service"] for q in queries}
+    first = decisions.get("inspect", {})
+    last = decisions.get("resolve", first)
+    answers = [e for e in requests if e["event"] == "end"]
+    measured = [q["result"].get("values", {}) if q["tool"] == "window" else q["result"] for q in queries]
+    result = dict(system=AGENT_VERSION, incident=key, suite=row.suite, dataset=row.dataset, fault=row.fault, truth=truth,
+                  prediction=rank[0], rank=rank.index(truth)+1 if truth in rank else 0, correct=rank[0]==truth,
+                  mode=report["mode"], confidence=report["confidence"], prior_method=method, prior=order[0],
+                  prior_rank=order.index(truth)+1 if truth in order[:5] else 0,
+                  previous=previous["ranking"][0] if previous else None,
+                  initial=names[first["first"]] if first else order[0], stop=report.get("stop", "local"),
+                  initial_p=first["probability"]/100 if first else None,
+                  empty_followup="resolve" in decisions and not measured[-1],
+                  p=last["probability"]/100 if last else None, hypothesis=report["fault_hypothesis"],
+                  indicator=report["root_cause_indicator"], tied=bool(report["tied_indicators"]),
+                  facts=len(report["evidence"]), verified=sum(checks.values()), sources="+".join(case["sources"]),
+                  offered=truth in tool_candidates(case, order) if routed else False,
+                  fact_sources="|".join(r["source"] for r in report["evidence"]),
+                  tool_calls=len(queries), services=len(set(names.values())), tools="|".join(q["tool"] for q in queries),
+                  checks=" / ".join(f"{q['tool']} for {q['service']}" for q in queries),
+                  useful_results=sum(map(bool, measured)), investigated=truth in names.values(),
+                  cited=truth in [names[last[k]] for k in ("first","second")] if last else False,
+                  first_pair_hit=truth in list(names.values())[:2],
+                  citation_matches=sum(names[last[k]]==rank[i] for i,k in enumerate(("first","second"))) if last else 0,
+                  empty_lead=bool(last and not measured[list(names).index(last["first"])]),
+                  model_hypothesis=last.get("cause"), explanation=last.get("explanation"),
+                  action=report["recommended_action"],
+                  followup="resolve" in decisions, rounds=len(decisions), seconds=report["run_seconds"],
+                  tool_seconds=sum(report.get("tool_seconds", [])), calls=sum(e["event"]=="start" for e in requests),
+                  failures=sum(e["status"]!="200" for e in answers),
+                  request_span_seconds=max(e["time"] for e in requests)-min(e["time"] for e in requests)
+                                       if requests else None,
+                  api_seconds=sum(e["seconds"] for e in answers),
+                  tokens=sum(e.get("tokens") or 0 for e in answers))
+    tools = [dict(system=AGENT_VERSION, incident=key, position=i+1, tool=q["tool"], service=q["service"],
+                  target_hit=q["service"]==truth, nonempty=bool(measured[i]),
+                  cited=q["id"] in (last["first"], last["second"]), seconds=report["tool_seconds"][i])
+             for i, q in enumerate(queries)]
+    return result, tools
+
+
+def paired_changes(frame, column):
+    old = frame[column]
+    matched = frame[old.notna()]
+    old = matched[column]
+    good = old == matched.truth
+    fixed = int((~good & matched.correct).sum())
+    lost = int((good & ~matched.correct).sum())
+    return dict(n=len(matched), previous_correct=int(good.sum()), changed=int((old != matched.prediction).sum()),
+                fixed=fixed, regressed=lost, net=fixed-lost,
+                correction_rate=fixed/int((~good).sum()) if not good.all() else None,
+                regression_rate=lost/int(good.sum()) if good.any() else None)
+
+
+def agent_metrics(frame):
+    result = measure(frame)
+    ranks = frame["rank"]
+    facts = Counter(s for record in frame.fact_sources for s in record.split("|"))
+    result["accuracy_at_4"] = float(ranks.between(1, 4).mean())
+    result.update(avg_at_5=sum(result[f"accuracy_at_{k}"] for k in range(1, 6))/5,
+                  rank_histogram=ranks.value_counts().to_dict(),
+                  mean_rank_when_found=float(ranks[ranks>0].mean()) if (ranks>0).any() else None,
+                  misses_at_5=int(ranks.eq(0).sum()),
+                  ndcg_at_5=float((1/np.log2(1+ranks.where(ranks>0))).fillna(0).mean()),
+                  facts_by_source=dict(facts),
+                  resource_joint_accuracy=(result["resource_service_and_indicator_hits"]/result["resource_cases"]
+                                           if result["resource_cases"] else None),
+                  reports_with_action=int(frame.action.fillna("").ne("").sum()),
+                  reports_with_failures=int((frame.failures>0).sum()),
+                  failed_attempts=int(frame.failures.sum()),
+                  fallback_count=int(frame["mode"].eq("fallback").sum()),
+                  prior_ranking=ranking_metrics(frame.prior_rank),
+                  versus_statistics=paired_changes(frame, "prior"), versus_v5=paired_changes(frame, "previous"),
+                  p90_seconds=float(frame.seconds.quantile(.9)), p99_seconds=float(frame.seconds.quantile(.99)))
+    agent = frame[frame["mode"]=="gemini"].copy()
+    if len(agent):
+        brier, ece = calibration_metrics(agent.assign(hit=agent.correct.astype(int)))
+        p = agent.p.clip(1e-12, 1-1e-12)
+        bins = agent.groupby((agent.p*10).astype(int).clip(upper=9))
+        accepted = agent[agent.stop=="conclude"]
+        escalated = agent[agent.stop=="human_review"]
+        errors = agent[~agent.correct]
+        # Probability that a correct diagnosis outranks an error in confidence, with half credit for ties.
+        hits = len(agent)-len(errors)
+        auc = ((agent.p.rank()[agent.correct].sum()-hits*(hits+1)/2)/(hits*len(errors))
+               if hits and len(errors) else None)
+        failures = dict(outside_menu=int((~errors.offered).sum()),
+                        never_queried=int((errors.offered & ~errors.investigated).sum()),
+                        queried_but_not_cited=int((errors.investigated & ~errors.cited).sum()),
+                        ranked_second=int(errors.cited.sum()))
+        spans = agent.request_span_seconds.dropna()
+        result["investigation"] = dict(
+            n=len(agent), initial_correct=int((agent.initial==agent.truth).sum()),
+            error_stage=failures, override_rate=float((agent.prior!=agent.prediction).mean()),
+            median_request_span_seconds=float(spans.median()) if len(spans) else None,
+            p50_request_span_seconds=float(spans.median()) if len(spans) else None,
+            p95_request_span_seconds=float(spans.quantile(.95)) if len(spans) else None,
+            explanation_coverage=float(agent.explanation.fillna("").ne("").mean()),
+            followups=int(agent.followup.sum()), followup_changes=paired_changes(agent[agent.followup], "initial"),
+            empty_followups=int(agent.empty_followup.sum()),
+            increased_confidence_after_empty_followup=int((agent.empty_followup & (agent.p>agent.initial_p)).sum()),
+            stop_reasons=agent.stop.value_counts().to_dict(), candidate_recall=float(agent.offered.mean()),
+            true_service_queried=float(agent.investigated.mean()), true_service_cited=float(agent.cited.mean()),
+            first_pair_recall=float(agent.first_pair_hit.mean()), empty_lead_citations=int(agent.empty_lead.sum()),
+            citation_service_match_rate=float(agent.citation_matches.sum()/(2*len(agent))),
+            queries_on_new_true_service=int((agent.investigated & ~agent.first_pair_hit).sum()),
+            followup_rate=float(agent.followup.mean()), mean_services=float(agent.services.mean()),
+            human_review_rate=float(len(escalated)/len(agent)),
+            error_detection_rate=float((errors.stop=="human_review").mean()) if len(errors) else None,
+            review_precision=float((~escalated.correct).mean()) if len(escalated) else None,
+            conclusive_accuracy=float(accepted.correct.mean()) if len(accepted) else None,
+            incorrect_conclusions=int((~accepted.correct).sum()),
+            errors_sent_for_review=int((~escalated.correct).sum()),
+            high_confidence_errors=int(((agent.p>=.8) & ~agent.correct).sum()),
+            hypotheses=agent.model_hypothesis.value_counts().to_dict(),
+            two_services_checked=float((agent.services>=2).mean()), tools_per_case=float(agent.tool_calls.mean()),
+            successful_rounds=int(agent.rounds.sum()), mean_rounds=float(agent.rounds.mean()),
+            verified_queries=int(agent.tool_calls.sum()), nonempty_results=int(agent.useful_results.sum()),
+            nonempty_rate=float(agent.useful_results.sum()/agent.tool_calls.sum()),
+            mean_model_confidence=float(agent.p.mean()), brier=float(brier), ece_10=float(ece),
+            confidence_auroc=auc,
+            binary_log_loss=float(-np.where(agent.correct, np.log(p), np.log1p(-p)).mean()),
+            reliability_bins={int(k):dict(n=len(g), accuracy=float(g.correct.mean()), confidence=float(g.p.mean()))
+                              for k,g in bins},
+            mean_tool_seconds=float(agent.tool_seconds.mean()), tool_sequences=agent.tools.value_counts().to_dict())
+    return result
+
+
+def agent_progress():
+    """Read completed reports atomically while the workers are running."""
+    rows = []
+    for row in cases().itertuples(index=False):
+        path = AGENT/"agent"/(case_id(row.case)+".json")
+        if path.exists():
+            r = read(path)
+            rows.append(dict(route=r["mode"], correct=r["ranking"][0]==row.root_cause_service,
+                             prior=r["statistical_order"][0]==row.root_cause_service, stop=r.get("stop","local"),
+                             followup="resolve" in r.get("history", {})))
+    print(f"{AGENT_VERSION} · {len(rows)}/735 reports complete")
+    if rows:
+        d = pd.DataFrame(rows)
+        print(d.groupby("route").agg({"correct":["size","sum","mean"],"prior":"sum","followup":"sum"}))
+        print(f"Completed accuracy {d.correct.sum()}/{len(d)} ({d.correct.mean():.2%})", Counter(d.stop))
+    path = AGENT/"requests.jsonl"
+    if path.exists():
+        events = [json.loads(s) for s in path.read_text().splitlines() if s.endswith("}")]
+        print("API", Counter(e.get("status","attempts") for e in events))
+    print("Unresolved", Counter(read(p)["reason"] for p in (AGENT/"pending").glob("*.json")
+                                if not (AGENT/"agent"/p.name).exists()))
+
+
+def evaluate_agent(rates=None):
+    from concurrent.futures import ThreadPoolExecutor
+    events = defaultdict(list)
+    ledger_path = AGENT/"requests.jsonl"
+    for line in ledger_path.read_text().splitlines() if ledger_path.exists() else []:
+        event = json.loads(line)
+        events[event["key"]].append(event)
+    catalog = list(cases().itertuples(index=False))
+    ready = [r for r in catalog if (AGENT/"agent"/(case_id(r.case)+".json")).exists()]
+    if not ready:
+        raise ValueError("No completed agent reports")
+    with ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(lambda row: agent_case(row, events[case_id(row.case)]), ready))
+    frame = pd.DataFrame([row for row, _ in results])
+    tools = pd.DataFrame([q for _, group in results for q in group])
+    result = dict(system=AGENT_VERSION, expected=len(catalog), completed=len(ready), pending=len(catalog)-len(ready),
+                  completion_rate=len(ready)/len(catalog), correct_over_catalog=int(frame.correct.sum())/len(catalog),
+                  model=MODEL, overall=agent_metrics(frame), tools={}, api={}, intervals={})
+    for field in ("suite", "dataset", "fault", "truth", "confidence", "mode", "sources", "prior_method", "stop"):
+        result["by_"+field] = {name: agent_metrics(g) for name, g in frame.groupby(field)}
+    reviews = frame[frame["mode"]=="gemini"]
+    result["reviews_by_suite"] = {name: agent_metrics(g) for name, g in reviews.groupby("suite")}
+    result["reviews_by_fault"] = {name: agent_metrics(g) for name, g in reviews.groupby("fault")}
+    for name, group in tools.groupby("tool") if len(tools) else []:
+        result["tools"][name] = dict(calls=len(group), incidents=group.incident.nunique(),
+            nonempty=int(group.nonempty.sum()), share=float(len(group)/len(tools)),
+            on_true_service=int(group.target_hit.sum()), cited=int(group.cited.sum()),
+            mean_seconds=float(group.seconds.mean()), p50_seconds=float(group.seconds.median()),
+            p95_seconds=float(group.seconds.quantile(.95)))
+    for name, group in [("all", frame), ("gemini", reviews), *frame.groupby("suite")]:
+        if group.empty:
+            continue
+        indexed = group.set_index(["dataset", "truth", "fault", "incident"], drop=False)
+        correct = indexed.correct.astype(int)
+        intervals = {"accuracy": cluster_interval(correct, "accuracy")}
+        for col in ("prior", "previous"):
+            valid = indexed[col].notna()
+            if valid.any():
+                delta = correct - (indexed[col]==indexed.truth).astype(int)
+                intervals[col] = cluster_interval(delta[valid], "change")
+        result["intervals"][name] = intervals
+    log = [e for entries in events.values() for e in entries]
+    for stage in ["all", *sorted({e["stage"] for e in log})]:
+        batch = [e for e in log if stage=="all" or e["stage"]==stage]
+        starts = [e for e in batch if e["event"]=="start"]
+        ends = [e for e in batch if e["event"]=="end"]
+        counts = Counter(e["status"] for e in ends)
+        tokens = sum(e.get("tokens") or 0 for e in ends)
+        inputs = sum(e.get("input_tokens") or 0 for e in ends)
+        seconds = pd.Series([e["seconds"] for e in ends], dtype=float)
+        estimate = (inputs*rates[0]+(tokens-inputs)*rates[1])/1e6 if rates else None
+        result["api"][stage] = dict(attempts=len(starts), statuses=dict(counts),
+            failed_attempts=len(ends)-counts["200"],
+            incidents=len({e["key"] for e in starts}),
+            with_errors=len({e["key"] for e in ends if e["status"]!="200"}),
+            elapsed_seconds=max(e["time"] for e in batch)-min(e["time"] for e in batch) if batch else None,
+            request_seconds=float(seconds.sum()),
+            quota_events=dict(Counter(e["quota"] for e in ends if e.get("quota"))),
+            error_rate=1-counts["200"]/len(starts) if starts else None,
+            success_rate=counts["200"]/len(starts) if starts else None,
+            retries=len(starts)-len({(e["key"], e["stage"]) for e in starts}),
+            by_slot=dict(Counter(e["slot"] for e in starts)), unfinished=len(starts)-len(ends),
+            input_tokens=inputs, output_tokens=sum(e.get("output_tokens") or 0 for e in ends),
+            tokens=tokens, missing_usage=len(starts)-sum(e.get("tokens") is not None for e in ends),
+            mean_seconds=float(seconds.mean()) if len(seconds) else None,
+            p99_seconds=float(seconds.quantile(.99)) if len(seconds) else None,
+            median_seconds=float(seconds.median()) if len(seconds) else None,
+            p50_seconds=float(seconds.median()) if len(seconds) else None,
+            p95_seconds=float(seconds.quantile(.95)) if len(seconds) else None,
+            estimated_usd=estimate, estimated_usd_per_incident=estimate/len(frame) if rates else None)
+    result["rates_per_million"] = rates
+    result["actual_billing_usd"] = None
+    result["human_review"] = human_review(pd.concat([
+        frame.assign(method=AGENT_VERSION), frame.assign(method="action", hypothesis=frame.action),
+        reviews.assign(method="explanation", hypothesis=reviews.explanation),
+        reviews.assign(method="tool_selection", hypothesis=reviews.checks),
+        reviews.assign(method="stop", hypothesis=reviews.stop)
+    ], ignore_index=True), AGENT)
+    frame.to_csv(AGENT/"cases.csv", index=False)
+    tools.to_csv(AGENT/"tools.csv", index=False)
+    pd.crosstab(frame.truth, frame.prediction).to_csv(AGENT/"confusion.csv")
+    save(AGENT/"metrics.json", result)
+    print(f"Verified {len(ready)}/{len(catalog)} {AGENT_VERSION} reports")
+    print(frame.groupby(["mode", "suite"]).correct.agg(["size","sum","mean"]))
+    print(result["overall"], result["api"]["all"])
 
 
 def evaluate_profile(version):
@@ -410,7 +696,7 @@ def evaluate_profile(version):
     print(frame.groupby(["route", "suite"])[["prior", "initial", "final"]].sum())
     for name, part in [("All", frame), *frame.groupby("route")]:
         print(f"{name} {part.final.sum()}/{len(part)} ({part.final.mean():.2%}), "
-              f"median {part.seconds.median():.2f}s, p95 {part.seconds.quantile(.95):.2f}s")
+              f"P50 {part.seconds.median():.2f}s, P95 {part.seconds.quantile(.95):.2f}s")
         for step in ("prior", "initial"):
             fixed = (~part[step] & part.final).sum()
             lost = (part[step] & ~part.final).sum()
@@ -479,7 +765,8 @@ def evaluate_re2_ob():
                    "prompt_tokens_total": int(gemini.prompt_tokens.fillna(0).sum()),
                    "output_tokens_total": int(gemini.output_tokens.fillna(0).sum())},
         "runtime_seconds": {"mean": float(df.elapsed_seconds.mean()), "median": float(df.elapsed_seconds.median()),
-                            "p95": float(np.percentile(df.elapsed_seconds, 95)), "max": float(df.elapsed_seconds.max())},
+                            "p50": float(df.elapsed_seconds.median()), "p95": float(np.percentile(df.elapsed_seconds, 95)),
+                            "max": float(df.elapsed_seconds.max())},
         "by_fault": by("fault"), "by_service": by("truth")}
     values["baseline"]["classification"] = top_choice(df, "baseline_top")
     values["gemini"]["classification"] = top_choice(gemini, "gemini_top")
@@ -500,12 +787,19 @@ def evaluate_re2_ob():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--progress", action="store_true", help="Inspect the running agent without replay or API calls")
+    mode.add_argument("--"+AGENT_PROFILE, "--agent", dest="agent", action="store_true",
+                      help=f"Replay {AGENT_VERSION} decisions and measure agent behavior")
     mode.add_argument("--profile", choices=["v5"], help="Check the saved V5 model votes against the statistical prior")
     mode.add_argument("--re2-ob", action="store_true", help="Analyze the original 90 single-call reports")
     mode.add_argument("--original", action="store_true", help="Score the original three-system benchmark")
     parser.add_argument("--rates", nargs=2, type=float, metavar=("INPUT", "OUTPUT"),
-                        help="Original benchmark USD per million tokens")
+                        help=f"USD per million tokens for --{AGENT_PROFILE} or --original")
     args = parser.parse_args()
+    if args.progress:
+        return agent_progress()
+    if args.agent:
+        return evaluate_agent(args.rates)
     if args.profile:
         evaluate_profile(args.profile)
         return

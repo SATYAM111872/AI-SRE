@@ -18,6 +18,7 @@ Each system receives a score only after it covers every case in that table. **Co
 | V3 | 638/735 | 86.80% | 91.56% | 94.15% | 97.96% | 0.9093 |
 | V4 | 641/735 | 87.21% | 91.02% | 94.01% | 98.64% | 0.9120 |
 | V5 | 699/735 | 95.10% | 97.41% | 98.10% | 99.46% | 0.9678 |
+| V6 | 702/735 | 95.51% | 97.96% | 98.37% | 99.46% | 0.9711 |
 
 ## RE1
 
@@ -29,6 +30,7 @@ Each system receives a score only after it covers every case in that table. **Co
 | V3 | 345/375 | 92.00% | 94.67% | 96.00% | 98.67% | 0.9439 |
 | V4 | 345/375 | 92.00% | 94.67% | 96.00% | 98.67% | 0.9439 |
 | V5 | 354/375 | 94.40% | 96.53% | 97.07% | 98.93% | 0.9604 |
+| V6 | 354/375 | 94.40% | 96.53% | 97.07% | 98.93% | 0.9604 |
 
 ## RE2
 
@@ -40,6 +42,7 @@ Each system receives a score only after it covers every case in that table. **Co
 | V3 | 246/270 | 91.11% | 96.30% | 98.52% | 100.00% | 0.9480 |
 | V4 | 239/270 | 88.52% | 93.70% | 97.04% | 100.00% | 0.9294 |
 | V5 | 255/270 | 94.44% | 97.78% | 98.89% | 100.00% | 0.9674 |
+| V6 | 258/270 | 95.56% | 99.26% | 99.63% | 100.00% | 0.9762 |
 
 ## RE3
 
@@ -51,8 +54,46 @@ Each system receives a score only after it covers every case in that table. **Co
 | V3 | 47/90 | 52.22% | 64.44% | 73.33% | 88.89% | 0.6491 |
 | V4 | 57/90 | 63.33% | 67.78% | 76.67% | 94.44% | 0.7269 |
 | V5 | 90/90 | 100.00% | 100.00% | 100.00% | 100.00% | 1.0000 |
+| V6 | 90/90 | 100.00% | 100.00% | 100.00% | 100.00% | 1.0000 |
 
 <!-- rankings:end -->
+
+## V6 investigation agent
+
+The [V6 agent](flow.md#v6-investigation-agent) uses the same local decisions, candidate ranking and routing rule as V5. The model can choose two checks, request another measurement and flag a provisional prediction. We count every completed case, including flagged predictions. The supplied fault time is available to both systems. The evaluation measures service localization on these development cases. It cannot establish generalization to new services.
+
+### What changed
+
+**702 of 735 first choices were correct (95.51%).** The local route got 548/572 right. Gemini got 154/163 right, including 72/81 in RE2 and 82/82 in RE3. The one-case pilot identified `adservice` correctly in incident `9f3df0dd7d1b`. It counted once. Every incident finished without fallback.
+
+Compared with V5, the agent fixed four misses and lost one correct prediction. All five changes occurred in RE2. Compared with the statistical ranking alone, it kept 161 of 163 first choices, fixed zero errors, lost one correct choice and changed one incorrect choice to another incorrect service. The prior alone scored 703/735, including 155/163 on the same review cases.
+
+All nine Gemini errors came from RE2, five on delay and four on packet loss. The true service was available in every menu. Seven errors ranked it second and two never queried it. All nine received 85% confidence and a conclusive decision. No incident was flagged for human review.
+
+**Tool use.** The model selected 310 metric windows, 14 log queries and three trace queries. Four log queries returned empty results. Only `d20372a3bed7` used an optional third check. Confidence in `ts-auth-service` increased from 72% to 85% after an empty log result. The prediction remained correct, but the new measurement provided no support for increasing confidence.
+
+**Run reliability.** Gemini returned 327 valid responses in 425 attempts. There were 51 HTTP 503 errors and 47 per-minute rate limits. Two incidents resumed after temporary outages. Known usage was 498,278 tokens. Diagnosis latency across all 735 incidents was 0.172 s at P50 and 36.002 s at P95. Local decisions took 0.140 s at P50 and 1.148 s at P95. Gemini reviews took 15.734 s at P50 and 48.714 s at P95. Individual API attempts took 2.313 s at P50 and 8.405 s at P95.
+
+### Evidence and accuracy
+
+The evaluator replayed all 735 reports, including 2,125 measurements (2,026 metric, 56 log and 43 trace observations) and 327 tool results. Every measurement matched its source. All reports include a suggested action. Explanation accuracy, semantic hallucination rate and action suitability remain unscored because the review worksheet has no independent judgments. The API ledger reports 474,672 input and 23,606 output tokens. The 98 failed attempts have no usage figures. Actual cost was unavailable.
+
+**The service and the fault indicator are separate targets.** The system located the right service in 404 of 405 resource cases. It also matched the primary resource indicator in only 142/405 (35.06%). The reports flagged 290 ties. For example, the primary indicator was CPU on 97 of 120 disk incidents. A matching observation confirms what changed, but cannot by itself identify the fault mechanism.
+
+Across the 735 cases, 25 of the 33 service misses were packet loss, seven delay and one disk. Acc@4 was 98.78%, Avg@5 was 98.01%, nDCG@5 was 0.9770 and macro F1 was 0.9561. The grouped 95% interval for Acc@1 was 92.91% to 97.81%. The observed improvement over V5 was 0.41 percentage points, with a paired interval of −0.14 to +0.96 points. These data are consistent with no improvement.
+
+Mean Gemini confidence was 89.23% against 94.48% observed accuracy. Brier score was 0.0521, log loss 0.2109, ten-bin calibration error 5.25 percentage points and confidence AUROC 0.7857. All nine errors were in the 85% confidence group, which had 64 correct predictions out of 73.
+
+### Reading the evaluation
+
+Run `python compare_systems.py --v6` to verify saved reports and refresh the evaluation files. Launch the [Streamlit dashboard](README.md#streamlit-dashboard) with `python -m streamlit run dashboard.py --server.address 127.0.0.1`. The full metrics and per-incident exports are also available under `reports/investigation_v2/v6/`.
+
+- **Ranking** includes Acc@1 through Acc@5, their mean Avg@5, MRR@5, nDCG@5, rank counts and misses. Each incident has one labeled service. A missing service receives zero credit. The classification scores include macro, micro and support-weighted precision, recall and F1. Macro scores average services present as labels within each group. Balanced accuracy equals macro recall.
+- **Comparisons** count corrections and regressions on paired cases. Intervals use 5,000 bootstrap draws of service and fault groups within each dataset. They describe sensitivity to the sampled incidents. They exclude randomness from repeating model calls.
+- **Investigation** covers candidate availability, tool choices, evidence coverage, follow-ups and stopping behavior. Each wrong model decision is assigned to the earliest missed opportunity. The correct service could be absent from the menu, available but never checked, checked but omitted from the two citations, or ranked second.
+- **Confidence** uses the model's stated probability that its first service is correct. The evaluator computes Brier score, log loss, expected calibration error with ten bins and confidence AUROC. AUROC is undefined for groups with only correct or only incorrect predictions. The local route has qualitative confidence only.
+- **Reliability** covers successful rounds, request attempts, statuses, quota events, retry counts, latency percentiles and known token usage. Diagnosis time covers the invocation that produced the report. The request span includes waits between the first attempt and last response across resumes. The ledger retains failures. Supply optional USD rates per million tokens with `--rates INPUT OUTPUT` for an estimate. Missing usage and actual billing remain unknown.
+- **Validation** compares the cited measurements and tool outputs with raw telemetry. Joint indicator accuracy requires the right service and a matching primary indicator for CPU, memory, disk or socket faults. Other labels do not map directly to the reported symptoms. The [review worksheet](flow.md#observability-and-replay) separates explanation support, tool relevance, stopping decisions and proposed actions. Those rates require independent review.
 
 ## V5 fresh evaluation
 
@@ -64,7 +105,7 @@ Delay improved from 98 to 111 correct, packet loss from 84 to 94 and disk faults
 
 **Contribution of Gemini.** V5's statistical prior alone scored 703/735 (95.65%), including 155/163 on the Gemini route. Gemini corrected one statistical miss and overturned five correct first choices. The improved model-route score over V4 measures the combined effect of the new evidence, prior and prompt. It does not establish that calling Gemini improved ranking accuracy.
 
-V5 used 181 API attempts, with 163 successful responses, 17 HTTP 503 responses and one rate-limit response. All cases finished without fallback. Reported tokens fell from 1,077,919 in V4 to 228,182 in V5. Median wall time per Gemini incident was 4.91 seconds and p95 was 17.25 seconds, including waits within the successful invocation. Billing was not measured.
+V5 used 181 API attempts, with 163 successful responses, 17 HTTP 503 responses and one rate-limit response. All cases finished without fallback. Reported tokens fell from 1,077,919 in V4 to 228,182 in V5. P50 wall time per Gemini incident was 4.91 seconds and P95 was 17.25 seconds, including waits within the successful invocation. Billing was not measured.
 
 ## V4 fresh evaluation
 

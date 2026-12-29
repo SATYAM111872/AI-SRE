@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from prepare_cases import ROOT as ORIGINAL, OUT as ADAPTIVE, case_id
+from prepare_cases import AGENT_VERSION, ROOT as ORIGINAL, OUT as ADAPTIVE, case_id, cases
 from sre_flow import DATA, REPORTS
 from telemetry import metric_records, rank, rank_relative
 
@@ -65,7 +65,7 @@ def ranking_metrics(ranks):
 def metrics(group):
     return {"cases": len(group), "processed": int(group.error.isna().sum()),
             **ranking_metrics(group.truth_rank),
-            "p95_seconds": float(np.percentile(group.seconds, 95)),
+            "p50_seconds": float(group.seconds.median()), "p95_seconds": float(np.percentile(group.seconds, 95)),
             "mean_seconds": float(group.seconds.mean())}
 
 
@@ -84,12 +84,18 @@ def ranking_sections(original, adaptive):
     v2 = adaptive[adaptive.system.isin(["V2 local", "V2 gemini"])]
     v3 = adaptive[adaptive.system == "V3"]
     systems = [("Baseline", baseline), ("V1", v1), ("V2", v2), ("V3", v3)]
-    for version in ("V4", "V5"):
+    for version in ("V4", "V5", AGENT_VERSION):
         finished = adaptive[adaptive.system == version]
         if len(finished):
             systems.append((version, finished))
+    reference = baseline
+    if reference.empty and not adaptive.empty:
+        catalog = cases()
+        reference = catalog.assign(key=catalog.case.map(case_id))
     lines = []
     for suite in SUITES:
+        scope = reference if suite == "All" else reference[reference.suite == suite]
+        expected = scope.set_index(["suite", "key"]).index
         lines += [f"## {suite}", "",
                   "| System | Correct / cases | Acc@1 | Acc@2 | Acc@3 | Acc@5 | MRR@5 |",
                   "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
@@ -99,9 +105,7 @@ def ranking_sections(original, adaptive):
             ranks = part.set_index(["suite", "key"])["rank"]
             if not ranks.index.is_unique:
                 raise ValueError(f"Duplicate {name} predictions in {suite}")
-            if name == "Baseline":
-                expected = ranks.index
-            elif not ranks.index.isin(expected).all():
+            if not ranks.index.isin(expected).all():
                 raise ValueError(f"{name} has incidents outside the baseline for {suite}")
             if not len(expected) or len(ranks) != len(expected):
                 lines.append(f"| {name} | Pending | - | - | - | - | - |")

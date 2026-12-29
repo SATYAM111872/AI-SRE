@@ -276,7 +276,7 @@ def observe(folder, case, data, menu, ids, offset=0):
         if spec["tool"] == "calls":
             result = [e for e in data["edges"] if name in (e["caller"], e["callee"])][:4]
         elif spec["tool"] == "errors":
-            result = data["logs"][name]
+            result = data["logs"].get(name, {})
         else:
             result = metric_window(folder, case["start"], name)
         output.append(dict(id=f"Q{n}", tool_id=i, **spec, result=result))
@@ -382,6 +382,16 @@ def markdown(key, case, result):
             if "first_unix" in r:
                 stamp = pd.to_datetime(r["first_unix"], unit="s", utc=True)
                 lines.append(f"  First matching incident log at {stamp}.")
+        if "history" in result:
+            history = result["history"]
+            answer = history.get("resolve", history["inspect"])
+            lines += ["", "## Agent investigation", ""]
+            for role, q in zip(("hypothesis", "alternative"), result["queries"]):
+                lines.append(f"- {q['service']} / {history['select'][role]} tested with {q['id']}")
+            lines += ["", f"Leading hypothesis — {answer['cause']} [{answer['first']}]. "
+                      f"Alternative — {result['ranking'][1]} [{answer['second']}].",
+                      "", "Model interpretation (requires review)", "", answer["explanation"],
+                      "", f"Stop decision — {result['stop']}. Model estimate {answer['probability']}%."]
         if "reviews" in result:
             lines += ["", "## Investigation stages", ""]
             for vote in result["reviews"]:
@@ -423,7 +433,7 @@ def markdown(key, case, result):
                     selected = " (cited by Gemini)" if q["id"] == result["model_vote"]["query"] else ""
                 lines += [f"**{q['id']}** {q['tool']} for {q['service']}{selected}", ""]
                 obs = q["result"]
-                if q["tool"] == "comparison":
+                if q["tool"] == "comparison" or "history" in result:
                     lines.append("```json")
                     lines.append(json.dumps(obs, indent=2))
                     lines.append("```")
